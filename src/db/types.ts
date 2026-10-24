@@ -46,6 +46,8 @@ export interface SourceRecord {
   rawTokens: number;
   cleanTokens: number;
   report?: CleaningReport;
+  /** Raw PDF bytes kept only when the source has pages requiring Vision rendering. */
+  fileBuffer?: ArrayBuffer;
   createdAt: number;
 }
 
@@ -159,6 +161,10 @@ export interface SettingsValues {
   dropBibliography: boolean;
   imageGrayscale: boolean;
   imageBoostContrast: boolean;
+  /** Configurable token threshold before attempting explicit context caching. */
+  explicitCacheMinTokens: number;
+  /** Per-model record of failed explicit cache minimum token thresholds learned at runtime. */
+  cacheMinTokensByModel: Record<string, number>;
 }
 
 export type SettingsKey = keyof SettingsValues;

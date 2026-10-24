@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { ModelOption } from '../config/models';
 
 export type WorkspaceTab = 'sources' | 'prompt' | 'pipeline' | 'result' | 'export';
 
@@ -10,11 +11,17 @@ interface UIState {
   isProcessing: boolean;
   setIsProcessing: (loading: boolean) => void;
   processingProgress: { current: number; total: number; message: string } | null;
-  setProcessingProgress: (progress: { current: number; total: number; message: string } | null) => void;
+  setProcessingProgress: (
+    progress: { current: number; total: number; message: string } | null,
+  ) => void;
+  isSettingsOpen: boolean;
+  setSettingsOpen: (open: boolean) => void;
+  loadedModels: ModelOption[];
+  setLoadedModels: (models: ModelOption[]) => void;
 }
 
 export const useUIStore = create<UIState>((set) => ({
-  activeTab: 'sources',
+  activeTab: 'prompt',
   setActiveTab: (tab) => set({ activeTab: tab }),
   selectedSourceId: null,
   setSelectedSourceId: (id) => set({ selectedSourceId: id }),
@@ -22,5 +29,8 @@ export const useUIStore = create<UIState>((set) => ({
   setIsProcessing: (isProcessing) => set({ isProcessing }),
   processingProgress: null,
   setProcessingProgress: (processingProgress) => set({ processingProgress }),
+  isSettingsOpen: false,
+  setSettingsOpen: (isSettingsOpen) => set({ isSettingsOpen }),
+  loadedModels: [],
+  setLoadedModels: (loadedModels) => set({ loadedModels }),
 }));
-

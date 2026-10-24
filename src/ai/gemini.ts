@@ -1,0 +1,489 @@
+import { GoogleGenAI, type Part as SdkPart } from '@google/genai';
+import type { z } from 'zod';
+import {
+  ProviderError,
+  type AIProvider,
+  type GenerateRequest,
+  type GenerateResult,
+  type Part,
+  type TextRequest,
+  type Usage,
+} from './provider';
+
+const BLOCKED_FINISH_REASONS = new Set([
+  'SAFETY',
+  'RECITATION',
+  'PROHIBITED_CONTENT',
+  'BLOCKLIST',
+  'SPII',
+  'IMAGE_SAFETY',
+]);
+
+function toSdkParts(parts: Part[]): SdkPart[] {
+  return parts.map((part) => {
+    if (part.kind === 'text') {
+      return { text: part.text };
+    }
+    return {
+      inlineData: {
+        mimeType: part.mime,
+        data: part.base64,
+      },
+    };
+  });
+}
+
+function extractUsage(usageMetadata: unknown): Usage {
+  if (typeof usageMetadata !== 'object' || usageMetadata === null) {
+    return { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+  }
+  const meta = usageMetadata as {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    cachedContentTokenCount?: number;
+  };
+  return {
+    inputTokens: meta.promptTokenCount ?? 0,
+    outputTokens: meta.candidatesTokenCount ?? 0,
+    cachedTokens: meta.cachedContentTokenCount ?? 0,
+  };
+}
+
+/**
+ * Extracts `retryAfterMs` from Gemini `google.rpc.RetryInfo` (`retryDelay: "16s"`)
+ * or standard HTTP `Retry-After` headers/messages.
+ */
+export function parseRetryAfterMs(raw: unknown): number | undefined {
+  if (typeof raw === 'object' && raw !== null) {
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj['retryAfterMs'] === 'number' && obj['retryAfterMs'] > 0) {
+      return obj['retryAfterMs'];
+    }
+  }
+  const text =
+    typeof raw === 'string'
+      ? raw
+      : raw instanceof Error
+        ? `${raw.message} ${JSON.stringify(raw)}`
+        : JSON.stringify(raw ?? '');
+
+  const retryDelayMatch = text.match(/"?retryDelay"?\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (retryDelayMatch?.[1]) {
+    const seconds = parseFloat(retryDelayMatch[1]);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.ceil(seconds * 1000);
+    }
+  }
+
+  const retryAfterMatch = text.match(/retry-after["\s:]+(\d+(?:\.\d+)?)/i);
+  if (retryAfterMatch?.[1]) {
+    const seconds = parseFloat(retryAfterMatch[1]);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.ceil(seconds * 1000);
+    }
+  }
+
+  return undefined;
+}
+
+function extractStatus(err: unknown): number | undefined {
+  if (typeof err === 'object' && err !== null) {
+    const obj = err as Record<string, unknown>;
+    if (typeof obj['status'] === 'number') return obj['status'];
+    if (typeof obj['statusCode'] === 'number') return obj['statusCode'];
+    if (typeof obj['code'] === 'number') return obj['code'];
+  }
+  if (err instanceof Error) {
+    const match = err.message.match(/\b(400|401|403|404|429|500|502|503|504)\b/);
+    if (match?.[1]) return parseInt(match[1], 10);
+  }
+  return undefined;
+}
+
+export function mapToProviderError(err: unknown, signal?: AbortSignal): ProviderError {
+  if (err instanceof ProviderError) return err;
+
+  if (signal?.aborted) {
+    return new ProviderError('aborted', 'Permintaan dibatalkan oleh pengguna.');
+  }
+
+  const message = err instanceof Error ? err.message : String(err ?? 'Kesalahan tidak dikenal');
+  const name = err instanceof Error ? err.name : '';
+
+  if (name === 'AbortError' || /\babort(ed)?\b/i.test(message)) {
+    return new ProviderError('aborted', 'Permintaan dibatalkan.');
+  }
+
+  const status = extractStatus(err);
+  const retryAfterMs = parseRetryAfterMs(err);
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    /API_KEY_INVALID|API key not valid|UNAUTHENTICATED|PERMISSION_DENIED|invalid api key/i.test(
+      message,
+    )
+  ) {
+    return new ProviderError(
+      'auth',
+      'API key tidak valid atau tidak memiliki izin akses. Periksa kembali API key di Pengaturan.',
+      status ?? 401,
+    );
+  }
+
+  if (status === 429 || /RESOURCE_EXHAUSTED|rate.?limit|too many requests/i.test(message)) {
+    const isHardQuota =
+      /billing|exceeded your current quota|daily.?quota|quota_exceeded/i.test(message) &&
+      retryAfterMs === undefined;
+    if (isHardQuota) {
+      return new ProviderError(
+        'quota',
+        'Kuota API habis. Periksa batas penggunaan atau tagihan akun Google AI Studio Anda.',
+        429,
+      );
+    }
+    return new ProviderError(
+      'rate_limit',
+      'Batas permintaan tercapai.',
+      429,
+      retryAfterMs,
+    );
+  }
+
+  if (status !== undefined && status >= 500 && status < 600) {
+    return new ProviderError(
+      'server',
+      `Layanan Gemini mengalami gangguan sementara (HTTP ${status}).`,
+      status,
+      retryAfterMs,
+    );
+  }
+
+  if (
+    name === 'TypeError' ||
+    /failed to fetch|networkerror|network request failed|econnreset|etimedout|enotfound|fetch failed/i.test(
+      message,
+    )
+  ) {
+    return new ProviderError(
+      'network',
+      'Koneksi jaringan terputus saat menghubungi Gemini API.',
+      status,
+    );
+  }
+
+  if (status === 400) {
+    return new ProviderError('invalid_output', message, 400);
+  }
+
+  return new ProviderError('server', message, status, retryAfterMs);
+}
+
+function stripJsonCodeFences(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('```')) {
+    return trimmed
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/, '')
+      .trim();
+  }
+  return trimmed;
+}
+
+export function formatZodIssues(error: z.ZodError): string {
+  return error.issues
+    .slice(0, 5)
+    .map((issue) => {
+      const path = issue.path.length > 0 ? issue.path.join('.') : '<root>';
+      return `- ${path}: ${issue.message}`;
+    })
+    .join('\n');
+}
+
+function isSchemaRejectionError(err: unknown): boolean {
+  const status = extractStatus(err);
+  if (status !== 400) return false;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /schema|response_json_schema|responseJsonSchema|response_schema|responseSchema|invalid argument|unsupported/i.test(
+    msg,
+  );
+}
+
+export class GeminiProvider implements AIProvider {
+  readonly id = 'gemini';
+  private readonly client: GoogleGenAI;
+
+  constructor(apiKey: string, client?: GoogleGenAI) {
+    this.client = client ?? new GoogleGenAI({ apiKey });
+  }
+
+  private inspectResponseAndExtractText(response: unknown): { text: string; usage: Usage } {
+    const res = (response ?? {}) as {
+      text?: string;
+      usageMetadata?: unknown;
+      promptFeedback?: { blockReason?: string };
+      candidates?: Array<{
+        finishReason?: string;
+        content?: { parts?: Array<{ text?: string }> };
+      }>;
+    };
+
+    const usage = extractUsage(res.usageMetadata);
+
+    if (res.promptFeedback?.blockReason) {
+      throw new ProviderError(
+        'blocked',
+        `Permintaan diblokir oleh kebijakan keamanan (${res.promptFeedback.blockReason}).`,
+      );
+    }
+
+    const candidate = res.candidates?.[0];
+    const finishReason = candidate?.finishReason;
+
+    if (finishReason === 'MAX_TOKENS') {
+      throw new ProviderError(
+        'truncated',
+        'Keluaran model terpotong karena mencapai batas token maksimum (MAX_TOKENS).',
+      );
+    }
+
+    if (finishReason && BLOCKED_FINISH_REASONS.has(finishReason)) {
+      throw new ProviderError(
+        'blocked',
+        `Keluaran diblokir oleh filter keamanan (${finishReason}).`,
+      );
+    }
+
+    const text =
+      typeof res.text === 'string'
+        ? res.text
+        : (candidate?.content?.parts?.map((p) => p.text ?? '').join('') ?? '');
+
+    if (!text.trim()) {
+      throw new ProviderError('invalid_output', 'Model mengembalikan respons kosong.');
+    }
+
+    return { text, usage };
+  }
+
+  async generateStructured<T>(req: GenerateRequest<T>): Promise<GenerateResult<T>> {
+    if (req.signal?.aborted) {
+      throw new ProviderError('aborted', 'Permintaan dibatalkan.');
+    }
+
+    const sdkParts = toSdkParts(req.parts);
+    let rawResponse: unknown;
+
+    try {
+      rawResponse = await this.client.models.generateContent({
+        model: req.model,
+        contents: [{ role: 'user', parts: sdkParts }],
+        config: {
+          ...(req.cacheName ? { cachedContent: req.cacheName } : { systemInstruction: req.system }),
+          responseMimeType: 'application/json',
+          responseJsonSchema: req.jsonSchema,
+          maxOutputTokens: req.maxOutputTokens,
+          temperature: req.temperature,
+          ...(req.signal ? { abortSignal: req.signal } : {}),
+        },
+      });
+    } catch (err: unknown) {
+      // Fallback path (AGENTS.md section 7): if endpoint rejects responseJsonSchema at runtime,
+      // fall back to JSON mode without responseJsonSchema and describe schema in prompt.
+      if (isSchemaRejectionError(err)) {
+        try {
+          const fallbackParts: SdkPart[] = [
+            ...sdkParts,
+            {
+              text: `\nReturn valid JSON matching this JSON Schema:\n${JSON.stringify(req.jsonSchema)}`,
+            },
+          ];
+          rawResponse = await this.client.models.generateContent({
+            model: req.model,
+            contents: [{ role: 'user', parts: fallbackParts }],
+            config: {
+              ...(req.cacheName
+                ? { cachedContent: req.cacheName }
+                : { systemInstruction: req.system }),
+              responseMimeType: 'application/json',
+              maxOutputTokens: req.maxOutputTokens,
+              temperature: req.temperature,
+              ...(req.signal ? { abortSignal: req.signal } : {}),
+            },
+          });
+        } catch (fallbackErr: unknown) {
+          throw mapToProviderError(fallbackErr, req.signal);
+        }
+      } else {
+        throw mapToProviderError(err, req.signal);
+      }
+    }
+
+    const { text, usage } = this.inspectResponseAndExtractText(rawResponse);
+    const cleanedJson = stripJsonCodeFences(text);
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(cleanedJson);
+    } catch (parseErr: unknown) {
+      const detail = parseErr instanceof Error ? parseErr.message : 'JSON tidak valid';
+      throw new ProviderError(
+        'invalid_output',
+        `- <root>: Respons bukan JSON yang sah (${detail})`,
+      );
+    }
+
+    const validation = req.schema.safeParse(parsed);
+    if (!validation.success) {
+      throw new ProviderError('invalid_output', formatZodIssues(validation.error));
+    }
+
+    return {
+      data: validation.data,
+      usage,
+    };
+  }
+
+  async generateText(req: TextRequest): Promise<{ text: string; usage: Usage }> {
+    if (req.signal?.aborted) {
+      throw new ProviderError('aborted', 'Permintaan dibatalkan.');
+    }
+
+    try {
+      const rawResponse = await this.client.models.generateContent({
+        model: req.model,
+        contents: [{ role: 'user', parts: toSdkParts(req.parts) }],
+        config: {
+          systemInstruction: req.system,
+          maxOutputTokens: req.maxOutputTokens,
+          temperature: req.temperature,
+          ...(req.signal ? { abortSignal: req.signal } : {}),
+        },
+      });
+      return this.inspectResponseAndExtractText(rawResponse);
+    } catch (err: unknown) {
+      throw mapToProviderError(err, req.signal);
+    }
+  }
+
+  async countTokens(model: string, parts: Part[]): Promise<number> {
+    try {
+      const response = await this.client.models.countTokens({
+        model,
+        contents: [{ role: 'user', parts: toSdkParts(parts) }],
+      });
+      return response.totalTokens ?? 0;
+    } catch (err: unknown) {
+      throw mapToProviderError(err);
+    }
+  }
+
+  async listModels(): Promise<{ id: string; displayName: string }[]> {
+    try {
+      const pagerOrList: unknown = await this.client.models.list();
+      const rawModels: Array<{
+        name?: string;
+        displayName?: string;
+        supportedActions?: string[];
+        supportedGenerationMethods?: string[];
+      }> = [];
+
+      if (
+        typeof pagerOrList === 'object' &&
+        pagerOrList !== null &&
+        Symbol.asyncIterator in pagerOrList
+      ) {
+        for await (const item of pagerOrList as AsyncIterable<{
+          name?: string;
+          displayName?: string;
+          supportedActions?: string[];
+          supportedGenerationMethods?: string[];
+        }>) {
+          rawModels.push(item);
+        }
+      } else if (Array.isArray(pagerOrList)) {
+        rawModels.push(
+          ...(pagerOrList as Array<{
+            name?: string;
+            displayName?: string;
+            supportedActions?: string[];
+            supportedGenerationMethods?: string[];
+          }>),
+        );
+      } else if (
+        typeof pagerOrList === 'object' &&
+        pagerOrList !== null &&
+        'models' in pagerOrList &&
+        Array.isArray((pagerOrList as { models: unknown[] }).models)
+      ) {
+        rawModels.push(
+          ...((pagerOrList as {
+            models: Array<{
+              name?: string;
+              displayName?: string;
+              supportedActions?: string[];
+              supportedGenerationMethods?: string[];
+            }>;
+          }).models),
+        );
+      }
+
+      const filtered: { id: string; displayName: string }[] = [];
+      for (const m of rawModels) {
+        const rawName = m.name ?? '';
+        if (!rawName) continue;
+        const id = rawName.replace(/^models\//, '');
+        const actions = m.supportedActions ?? m.supportedGenerationMethods;
+        const supportsGenerate = Array.isArray(actions)
+          ? actions.includes('generateContent')
+          : id.startsWith('gemini-') && !id.includes('embedding');
+
+        if (!supportsGenerate) continue;
+        filtered.push({
+          id,
+          displayName: m.displayName ? `${m.displayName} (${id})` : id,
+        });
+      }
+
+      return filtered;
+    } catch (err: unknown) {
+      throw mapToProviderError(err);
+    }
+  }
+
+  async createCache(args: {
+    model: string;
+    system: string;
+    parts: Part[];
+    ttlSeconds: number;
+  }): Promise<{ name: string; expiresAt: number }> {
+    try {
+      const created = await this.client.caches.create({
+        model: args.model,
+        config: {
+          systemInstruction: args.system,
+          contents: [{ role: 'user', parts: toSdkParts(args.parts) }],
+          ttl: `${args.ttlSeconds}s`,
+        },
+      });
+      const name = created.name;
+      if (!name) {
+        throw new ProviderError('server', 'Server tidak mengembalikan nama cache.');
+      }
+      const expiresAt = created.expireTime
+        ? new Date(created.expireTime).getTime()
+        : Date.now() + args.ttlSeconds * 1000;
+      return { name, expiresAt };
+    } catch (err: unknown) {
+      throw mapToProviderError(err);
+    }
+  }
+
+  async deleteCache(name: string): Promise<void> {
+    try {
+      await this.client.caches.delete({ name });
+    } catch (err: unknown) {
+      throw mapToProviderError(err);
+    }
+  }
+}

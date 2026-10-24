@@ -419,3 +419,72 @@ Aesthetic: utilitarian editorial workspace (Linear / Notion / Vercel Geist). Den
 - Exported `.docx` opens in Word and LibreOffice with correct page size, margins, columns, header/footer, shaded table headers, no raw LaTeX.
 - App installs as a PWA, loads offline, and parsing/editing/exporting work without network.
 - All checks in section 11 pass; no placeholders.
+
+## 14. Terminal rules (CRITICAL: a hung terminal wastes credits)
+
+This project is developed on Windows with PowerShell. Obey all of the following.
+
+1. **Never run a command that does not exit by itself in the foreground.** Forbidden in the foreground: `npm run dev`, `npm run preview`, `vite`, `npx vitest` / `npm test` in watch mode, `tsc --watch`, `eslint --watch`, any server, any REPL, any command that waits for `y/n` or other keyboard input.
+2. **Use single-run forms only:**
+
+   | Purpose | Command |
+   |---|---|
+   | Install | `npm install --no-audit --no-fund` (add new packages with `npm install <pkg> --no-audit --no-fund`) |
+   | Clean install (stage 6) | `npm ci --no-audit --no-fund` |
+   | Typecheck | `npm run typecheck` |
+   | Lint | `npm run lint` |
+   | Tests | `npm run test:run` (must map to `vitest run`; if `test:run` ever lacks `run`, fix the script first) |
+   | Build | `npm run build` |
+   | One test file | `npx vitest run <path>` |
+   | Scaffolding / generators | pass every non-interactive flag (`--yes`, `-y`, `--template`); never answer prompts by hand |
+
+3. **Set `CI=true` for any tool that might prompt or open a watcher** (PowerShell: `$env:CI='true'; <command>`).
+4. **Server verification protocol** (only when a task explicitly needs a running server, for example a browser check in stage 2, 5, or 6):
+   - Start the server with the agent's *background task* feature, never in the foreground.
+   - Wait for the ready line once (max 30 s), perform the check (HTTP request or browser tool), then **terminate the process immediately**. Confirm the port is free afterward.
+   - Never leave a server running when the stage ends.
+5. **Timeouts:** if any command shows no output for 3 minutes, stop it, report which command and the last output, and do not retry the same command more than once. `npm install` is the only exception (allow up to 12 minutes); do not start parallel installs.
+6. **Output discipline:** pipe noisy commands through a tail (PowerShell: `| Select-Object -Last 40`) and read only failures. Never print the lockfile, `dist/`, or `node_modules`.
+7. **No shell `grep` / `find` / `cat` on Windows.** Use the IDE's search and read tools. For the placeholder check in section 2, use the IDE search (regex `todo|fixme|mock response|rest of code|not implemented`, scope `src/`).
+8. Never run `npm audit fix --force`, `git push --force`, `git reset --hard`, or delete anything outside the project folder. Do not `git push` (the user pushes).
+
+## 15. Context rules (read less, write precisely)
+
+1. **Ignore files.**
+   - `.gitignore` must contain at least: `node_modules/`, `dist/`, `dev-dev-dist/`, `coverage/`, `*.log`, `.env`, `.env.*` (except `.env.example`), `.DS_Store`, `*.tsbuildinfo`.
+   - **Do NOT put `package-lock.json` in `.gitignore`.** It must be committed so `npm ci` works from a clean clone (stage 6 depends on it).
+   - Check the current Antigravity documentation or settings UI for the editor's *agent/indexing ignore* mechanism. If an ignore file for agent context is confirmed to exist (for example `.antigravityignore`, or support for `.cursorignore`-style files), create it with: `node_modules/`, `dist/`, `coverage/`, `package-lock.json`, `*.png`, `*.jpg`, `*.ico`, `*.webp`, `*.docx`, `*.pdf`, `*.pptx`, `samples/`, `*.log`. If the mechanism cannot be confirmed, create nothing, say so in the stage report, and rely on rules 2 to 4 below.
+2. **Every stage prompt declares a Read Scope and a Write Scope.** Read only files in the Read Scope. Anything else must be located with the IDE search tool and opened only for the specific lines needed. Do not list directories recursively, do not open the whole `src/`, and never open `package-lock.json`, `dist/`, `node_modules/` (exception: `node_modules/<pkg>/**/*.d.ts` when AGENTS.md section 2 rule 6 requires verifying a package API; search the `.d.ts` for the symbol instead of reading the whole file).
+3. **Write only inside the Write Scope.** If a fix needs a file outside it, make the minimal change, and list the file and the reason under "Out-of-scope edits" in the stage report.
+4. **Public signatures come from `STATE.md`, not from reading source.** Open a source file only when its signature in `STATE.md` is unclear or when you are modifying it.
+5. Read each file at most once per stage unless it changed. Do not re-read a file you just edited.
+
+## 16. STATE.md protocol (credit-saving handoff between stages)
+
+At the end of every stage, after all checks pass and before the commit, create or update `STATE.md` at the repo root. **Hard limit: 60 lines.** Format:
+
+```
+# STATE (updated: stage N, YYYY-MM-DD)
+## Status
+typecheck ok | lint ok | tests: <files>/<count> pass | build ok | placeholders: none
+## Decisions that affect later stages (max 8 lines)
+- <decision, one line each>
+## Modules (one line per file: path — key exports)
+src/ast/schema.ts — Block, SectionOutput, KnowledgeNode, MapOutput, Outline, toGeminiJsonSchema(schema)
+src/lib/tokens.ts — estimateTokens(text, multiplier?)
+...
+## Open issues (max 6 lines)
+- <issue>
+## Next
+Stage N+1: <first file to write>
+```
+
+Rules:
+- List only exports used across modules (not internals). One line per file, signature in compact form.
+- If the list would exceed 60 lines, collapse to folder level (`src/db/repos/* — one repo per table; see src/db/repos/index.ts`) and keep the most important cross-stage signatures.
+- `STATE.md` replaces `docs/PROGRESS.md` as the default handoff file. `docs/PROGRESS.md` stays as a longer narrative log (decisions, verification dates, measurements) but is **not** read at the start of a stage unless `STATE.md` points to it.
+- Each new stage chat starts with only `@AGENTS.md` and `@STATE.md` mentioned.
+
+## Precedence
+
+Sections 14, 15, and 16 override sections 11 and 12 where they conflict. In particular, section 12 step 1 now reads: "Read AGENTS.md and STATE.md only, then the stage's Read Scope", and step 6 now reads: "Update STATE.md (section 16) and append the narrative to docs/PROGRESS.md". Section 11's instruction to use `grep` means the IDE search tool on Windows.

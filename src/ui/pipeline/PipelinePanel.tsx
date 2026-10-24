@@ -1,0 +1,424 @@
+import React, { useEffect, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Clock,
+  Loader2,
+  MinusCircle,
+  Pause,
+  Play,
+  RotateCcw,
+  Square,
+  Timer,
+} from 'lucide-react';
+import { GeminiProvider } from '../../ai/gemini';
+import {
+  computePreflightEstimate,
+  defaultOrchestrator,
+  resetTaskToPending,
+  type OrchestratorState,
+  type PreflightEstimate,
+} from '../../ai/pipeline/orchestrator';
+import type { AIProvider } from '../../ai/provider';
+import { settingsRepo, tasksRepo, usageRepo } from '../../db/repos';
+import type { UsageTotals } from '../../db/repos/usage';
+import type { TaskPhase, TaskRecord, TaskStatus } from '../../db/types';
+import { formatNumber } from '../../lib/format';
+import { useUIStore } from '../../state/ui';
+import { PreflightPanel } from './PreflightPanel';
+
+interface PipelinePanelProps {
+  projectId: string;
+  providerOverride?: AIProvider;
+}
+
+const PHASE_ORDER: readonly TaskPhase[] = ['vision', 'map', 'outline', 'reduce'];
+
+const PHASE_TITLES: Record<TaskPhase, string> = {
+  vision: 'Vision (Transkripsi Halaman Scan/Foto)',
+  map: 'Map (Ekstraksi KnowledgeNode per Chunk)',
+  outline: 'Outline (Penyusunan Struktur Seksi)',
+  reduce: 'Reduce (Sintesis Dokumen per Seksi)',
+};
+
+const EMPTY_ESTIMATE: PreflightEstimate = {
+  phases: {
+    vision: {
+      phase: 'vision',
+      requests: 0,
+      cachedRequests: 0,
+      estimatedInputTokens: 0,
+      maxOutputTokensPerRequest: 1500,
+      totalMaxOutputTokens: 0,
+    },
+    map: {
+      phase: 'map',
+      requests: 0,
+      cachedRequests: 0,
+      estimatedInputTokens: 0,
+      maxOutputTokensPerRequest: 1500,
+      totalMaxOutputTokens: 0,
+    },
+    outline: {
+      phase: 'outline',
+      requests: 0,
+      cachedRequests: 0,
+      estimatedInputTokens: 0,
+      maxOutputTokensPerRequest: 1500,
+      totalMaxOutputTokens: 0,
+    },
+    reduce: {
+      phase: 'reduce',
+      requests: 0,
+      cachedRequests: 0,
+      estimatedInputTokens: 0,
+      maxOutputTokensPerRequest: 3500,
+      totalMaxOutputTokens: 0,
+    },
+  },
+  visionPagesCount: 0,
+  rawTokens: 0,
+  cleanTokens: 0,
+  savedTokens: 0,
+  savingsPercent: 0,
+  totalRequests: 0,
+  totalEstimatedInputTokens: 0,
+  totalMaxOutputTokens: 0,
+};
+
+export const TaskStatusChip: React.FC<{
+  status: TaskStatus;
+  onRetry?: () => void;
+  taskLabel?: string;
+}> = ({ status, onRetry, taskLabel }) => {
+  switch (status) {
+    case 'pending':
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium text-status-pending bg-app border border-line">
+          <Clock size={12} />
+          <span>Menunggu</span>
+        </span>
+      );
+    case 'running':
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium text-status-generating bg-status-generating/10 border border-status-generating/30">
+          <Loader2 size={12} className="animate-spin" />
+          <span>Memproses</span>
+        </span>
+      );
+    case 'done':
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium text-status-done bg-status-done/10 border border-status-done/30">
+          <CheckCircle2 size={12} />
+          <span>Selesai</span>
+        </span>
+      );
+    case 'skipped':
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium text-muted bg-app border border-line">
+          <MinusCircle size={12} />
+          <span>Dilewati</span>
+        </span>
+      );
+    case 'error':
+      return (
+        <button
+          type="button"
+          onClick={onRetry}
+          aria-label={taskLabel ? `Gagal — Coba lagi ${taskLabel}` : 'Gagal — Coba lagi'}
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium text-status-error bg-status-error/10 border border-status-error/40 hover:bg-status-error/20 transition-colors"
+        >
+          <AlertCircle size={12} />
+          <span>Gagal — Coba lagi</span>
+          <RotateCcw size={11} className="ml-0.5" />
+        </button>
+      );
+  }
+};
+
+export const PipelinePanel: React.FC<PipelinePanelProps> = ({
+  projectId,
+  providerOverride,
+}) => {
+  const setSettingsOpen = useUIStore((s) => s.setSettingsOpen);
+  const [orchState, setOrchState] = useState<OrchestratorState>(() =>
+    defaultOrchestrator.getState(),
+  );
+  const [inlineError, setInlineError] = useState<string | null>(null);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    return defaultOrchestrator.subscribe(setOrchState);
+  }, []);
+
+  useEffect(() => {
+    if (!orchState.rateLimitUntil) return;
+    const id = setInterval(() => {
+      setNowTick(Date.now());
+    }, 250);
+    return () => clearInterval(id);
+  }, [orchState.rateLimitUntil]);
+
+  const countdownSec =
+    orchState.rateLimitUntil && orchState.rateLimitUntil > nowTick
+      ? Math.ceil((orchState.rateLimitUntil - nowTick) / 1000)
+      : null;
+
+  const estimate =
+    useLiveQuery(() => computePreflightEstimate(projectId), [projectId]) ?? EMPTY_ESTIMATE;
+  const tasks =
+    useLiveQuery(() => tasksRepo.listByProject(projectId), [projectId]) ?? [];
+  const ledger = useLiveQuery(() => usageRepo.totalsByPhase(projectId), [projectId]);
+
+  const resolveProvider = async (): Promise<AIProvider | null> => {
+    if (providerOverride) return providerOverride;
+    const apiKey = (await settingsRepo.get('apiKey'))?.trim() ?? '';
+    if (!apiKey) {
+      setInlineError(
+        'API key belum diatur. Buka Pengaturan untuk memasukkan Gemini API key terlebih dahulu.',
+      );
+      return null;
+    }
+    return new GeminiProvider(apiKey);
+  };
+
+  const handleStartPipeline = async () => {
+    setInlineError(null);
+    const provider = await resolveProvider();
+    if (!provider) return;
+
+    void defaultOrchestrator.run({
+      projectId,
+      provider,
+    });
+  };
+
+  const handleRetryTask = async (task: TaskRecord) => {
+    setInlineError(null);
+    await resetTaskToPending(task.id);
+    if (!orchState.isRunning) {
+      const provider = await resolveProvider();
+      if (!provider) return;
+      void defaultOrchestrator.run({
+        projectId,
+        provider,
+      });
+    }
+  };
+
+  return (
+    <div className="p-4 md:p-6 max-w-4xl mx-auto w-full space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
+        <div>
+          <h2 className="text-[15px] font-semibold text-fg">Alur Pipeline AI (Map-Reduce)</h2>
+          <p className="text-[12px] text-muted">
+            Setiap hasil tugas langsung disimpan ke IndexedDB begitu lolos validasi skema.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {orchState.isRunning && !orchState.isPaused && (
+            <button
+              type="button"
+              onClick={() => defaultOrchestrator.pause('Dijeda oleh pengguna.')}
+              className="h-8 px-3 border border-line rounded-md text-[12px] font-medium hover:bg-surface inline-flex items-center gap-1.5"
+            >
+              <Pause size={13} />
+              <span>Jeda</span>
+            </button>
+          )}
+
+          {orchState.isPaused && (
+            <button
+              type="button"
+              onClick={() => defaultOrchestrator.resume()}
+              className="h-8 px-3 bg-primary text-primary-fg rounded-md text-[12px] font-medium inline-flex items-center gap-1.5"
+            >
+              <Play size={13} />
+              <span>Lanjutkan</span>
+            </button>
+          )}
+
+          {(orchState.isRunning || orchState.isPaused) && (
+            <button
+              type="button"
+              onClick={() => defaultOrchestrator.cancel()}
+              className="h-8 px-3 border border-status-error/40 text-status-error rounded-md text-[12px] font-medium hover:bg-status-error/10 inline-flex items-center gap-1.5"
+            >
+              <Square size={13} />
+              <span>Batalkan</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {inlineError && (
+        <div
+          role="alert"
+          className="p-3 rounded-md border border-status-error/40 bg-status-error/10 text-status-error text-[12px] flex items-center justify-between gap-2"
+        >
+          <span>{inlineError}</span>
+          {inlineError.includes('Pengaturan') && (
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="underline font-medium shrink-0"
+            >
+              Buka Pengaturan
+            </button>
+          )}
+        </div>
+      )}
+
+      {orchState.pauseReason && (
+        <div
+          role="alert"
+          className="p-3 rounded-md border border-status-warning/40 bg-status-warning/10 text-status-warning text-[12px] flex items-center justify-between gap-2"
+        >
+          <span>{orchState.pauseReason}</span>
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            className="underline font-medium shrink-0"
+          >
+            Pengaturan
+          </button>
+        </div>
+      )}
+
+      {countdownSec !== null && countdownSec > 0 && (
+        <div
+          role="status"
+          className="p-3 rounded-md border border-status-warning/40 bg-status-warning/10 text-status-warning text-[12px] flex items-center gap-2 font-mono"
+        >
+          <Timer size={14} className="shrink-0" />
+          <span>Batas permintaan tercapai. Mencoba lagi dalam {countdownSec} dtk.</span>
+        </div>
+      )}
+
+      <PreflightPanel
+        estimate={estimate}
+        isRunning={orchState.isRunning}
+        onConfirmStart={() => void handleStartPipeline()}
+      />
+
+      {/* Daftar Fase & Task */}
+      <section className="space-y-3" aria-label="Daftar Fase Pipeline">
+        {PHASE_ORDER.map((phase) => {
+          const phaseTasks = tasks.filter((t) => t.phase === phase);
+          const doneCount = phaseTasks.filter((t) => t.status === 'done').length;
+          const totalCount = phaseTasks.length;
+
+          return (
+            <div
+              key={phase}
+              className="bg-surface border border-line rounded-md p-3.5 space-y-2.5"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[13px] font-semibold text-fg">{PHASE_TITLES[phase]}</span>
+                <span className="text-[12px] font-mono text-muted tabular-nums">
+                  {doneCount} / {totalCount} tugas selesai
+                </span>
+              </div>
+
+              {phaseTasks.length === 0 ? (
+                <p className="text-[12px] text-muted">Belum ada tugas yang dijadwalkan.</p>
+              ) : (
+                <ul className="divide-y divide-line/60">
+                  {phaseTasks.map((task) => (
+                    <li
+                      key={task.id}
+                      className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-[12px]"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-mono text-muted truncate max-w-[260px]">
+                          {task.refId}
+                        </span>
+                        {task.attempts > 1 && (
+                          <span className="text-[11px] font-mono text-muted">
+                            (percobaan #{task.attempts})
+                          </span>
+                        )}
+                        {task.error && (
+                          <span className="text-[11px] text-status-error truncate max-w-xs">
+                            — {task.error}
+                          </span>
+                        )}
+                      </div>
+
+                      <TaskStatusChip
+                        status={task.status}
+                        taskLabel={task.refId}
+                        onRetry={() => void handleRetryTask(task)}
+                      />
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          );
+        })}
+      </section>
+
+      {orchState.warnings.length > 0 && (
+        <section
+          aria-label="Peringatan Rekonsiliasi Outline"
+          className="p-3 bg-surface border border-status-warning/40 rounded-md space-y-1 text-[12px]"
+        >
+          <div className="font-semibold text-status-warning">Catatan Penyesuaian Outline</div>
+          <ul className="list-disc pl-4 text-muted space-y-0.5">
+            {orchState.warnings.map((w, idx) => (
+              <li key={idx}>{w}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* Ledger Penggunaan Token */}
+      <section
+        aria-label="Ledger Penggunaan Token"
+        className="bg-surface border border-line rounded-md p-4 space-y-2.5"
+      >
+        <h3 className="text-[14px] font-semibold text-fg">Ledger Penggunaan Token</h3>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-[12px] tabular-nums">
+            <thead>
+              <tr className="border-b border-line text-muted">
+                <th className="py-1.5 pr-3 font-medium">Fase</th>
+                <th className="py-1.5 px-3 font-medium text-right">Panggilan</th>
+                <th className="py-1.5 px-3 font-medium text-right">Token Masuk</th>
+                <th className="py-1.5 px-3 font-medium text-right">Token Keluar</th>
+                <th className="py-1.5 px-3 font-medium text-right">Token Cache</th>
+                <th className="py-1.5 pl-3 font-medium text-right">Waktu</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-line/60 font-mono">
+              {PHASE_ORDER.map((phase) => {
+                const row: UsageTotals = ledger?.[phase] ?? {
+                  calls: 0,
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  cachedTokens: 0,
+                  ms: 0,
+                };
+                return (
+                  <tr key={phase}>
+                    <td className="py-1.5 pr-3 font-sans capitalize text-fg">{phase}</td>
+                    <td className="py-1.5 px-3 text-right">{row.calls}</td>
+                    <td className="py-1.5 px-3 text-right">{formatNumber(row.inputTokens)}</td>
+                    <td className="py-1.5 px-3 text-right">{formatNumber(row.outputTokens)}</td>
+                    <td className="py-1.5 px-3 text-right">{formatNumber(row.cachedTokens)}</td>
+                    <td className="py-1.5 pl-3 text-right">
+                      {(row.ms / 1000).toFixed(1)} dtk
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+};

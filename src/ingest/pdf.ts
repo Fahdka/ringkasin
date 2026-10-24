@@ -6,6 +6,25 @@ import { estimateTokens } from '../lib/tokens';
 import { normalizeText } from './clean';
 import { yieldEventLoop, type ParsedDocument, type ParsedPage } from './types';
 
+// Polyfill TC39 Map.prototype.getOrInsertComputed required by pdfjs-dist 6.x page.render()
+if (
+  typeof (Map.prototype as unknown as { getOrInsertComputed?: unknown }).getOrInsertComputed !==
+  'function'
+) {
+  Object.defineProperty(Map.prototype, 'getOrInsertComputed', {
+    value: function <K, V>(this: Map<K, V>, key: K, callbackfn: (key: K) => V): V {
+      if (this.has(key)) {
+        return this.get(key) as V;
+      }
+      const computed = callbackfn(key);
+      this.set(key, computed);
+      return computed;
+    },
+    configurable: true,
+    writable: true,
+  });
+}
+
 // Set worker source
 if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
   try {
@@ -71,8 +90,9 @@ export async function parsePdf(
   fileName: string,
   onProgress?: (current: number, total: number) => void,
 ): Promise<ParsedDocument> {
+  // Always pass a sliced copy so pdfjs worker transfer never detaches the caller's ArrayBuffer
   const loadingTask = pdfjsLib.getDocument({
-    data: new Uint8Array(buffer),
+    data: new Uint8Array(buffer.slice(0)),
     useSystemFonts: true,
     disableFontFace: true,
   });
@@ -142,7 +162,12 @@ export async function parsePdf(
  * and returns the JPEG as an ArrayBuffer.
  */
 export async function renderPdfPageToJpeg(buffer: ArrayBuffer, pageIndex: number): Promise<ArrayBuffer> {
-  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
+  // Always pass a sliced copy so repeated page renders never detach the stored PDF ArrayBuffer
+  const loadingTask = pdfjsLib.getDocument({
+    data: new Uint8Array(buffer.slice(0)),
+    useSystemFonts: true,
+    disableFontFace: true,
+  });
   const pdfDoc = await loadingTask.promise;
   const page = await pdfDoc.getPage(pageIndex);
 

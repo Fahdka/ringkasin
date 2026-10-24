@@ -27,17 +27,46 @@
 - Basis Data: `PageRecord.image` diubah menyimpan `ArrayBuffer` (bukan Blob) untuk stabilitas persistensi lintas browser/IndexedDB.
 - UI Sumber: DropZone responsif dengan dukungan kamera (`capture="environment"`), modal tempel teks, daftar berkas dengan toggle berkas/halaman reaktif tanpa re-parse, badge jenis, ukuran, perkiraan token mono, penghematan %, grid halaman, modal rincian laporan pembersihan, dan tombol hitung akurat.
 
+### Tahap 3 — Mesin AI, Pipeline Map-Reduce, Pengaturan & UI Alur/Prompt
+
+- **Temuan Dokumentasi Resmi `@google/genai` & Gemini API (2026-10-24):**
+  - **(a) Structured Output (`generateContent`):** `ai.models.generateContent({ model, contents, config })` menerima `responseMimeType: 'application/json'` dan `responseJsonSchema: object` (hasil `toGeminiJsonSchema`). Opsi lain di `GenerateContentConfig`: `systemInstruction`, `maxOutputTokens`, `temperature`, `cachedContent`, `abortSignal`. Saat `cachedContent` digunakan, `systemInstruction` tidak dikirim ulang karena sudah tersimpan di dalam cache.
+  - **(b) `countTokens`:** `ai.models.countTokens({ model, contents })` mengembalikan `{ totalTokens?: number }`.
+  - **(c) `models.list` & Filter Model:** `await ai.models.list()` mengembalikan async iterable `Pager<Model>` (atau objek `{ models }`). Setiap model memiliki `name` (prefiks `models/` dinormalisasi), `displayName`, dan `supportedActions` / `supportedGenerationMethods`. Model difilter berdasarkan dukungan `'generateContent'`.
+  - **(d) `usageMetadata`:** Terdapat pada `response.usageMetadata` dengan field `promptTokenCount`, `candidatesTokenCount`, dan `cachedContentTokenCount`.
+  - **(e) `caches.create` & Batas Minimum Token:** `ai.caches.create({ model, config: { systemInstruction, contents, ttl } })` dan `ai.caches.delete({ name })`. Definisi tipe `@google/genai` tidak mematok konstanta minimum token per model di sisi klien, sementara batas server bervariasi menurut keluarga model (mis. 4.096 atau 32.768 token untuk explicit caching). Oleh karena itu, batas minimum dijadikan konfigurasi (`explicitCacheMinTokens`, default `4096`), dan bila server mengembalikan HTTP 400 soal batas minimum token, angka penolakan tersebut ditangkap serta diingat per model di Dexie (`cacheMinTokensByModel`) lalu otomatis fallback tanpa cache eksplisit. Karena batas input Reduce adalah $\le 12.000$ token, cache eksplisit hampir pasti tidak terpakai pada model yang mensyaratkan batas tinggi (seperti 32.768 token), sehingga *implicit caching* (dengan meletakkan prefiks stabil di awal `parts`) yang berlaku secara efektif.
+  - **(f) Kesalahan 429 & `RetryInfo`:** `ApiError` dengan status 429 menyertakan detail `google.rpc.RetryInfo` (`"retryDelay": "16s"`) atau header `Retry-After`. `parseRetryAfterMs` mengekstrak durasi ini ke `ProviderError.retryAfterMs`.
+  - **(g) `finishReason`:** `'MAX_TOKENS'` dipetakan ke `ProviderError('truncated')`; `'SAFETY' | 'RECITATION' | 'PROHIBITED_CONTENT' | 'BLOCKLIST' | 'SPII'` atau `promptFeedback.blockReason` dipetakan ke `ProviderError('blocked')`.
+- **Provider & Infrastruktur Ketahanan (`src/ai/`):**
+  - `provider.ts`, `gemini.ts` (dengan fallback otomatis dari `responseJsonSchema` ke JSON mode + validasi Zod bila skema ditolak runtime dengan HTTP 400), dan `fake.ts` (`FakeProvider` yang dapat diskrip).
+  - `retry.ts`: full-jitter exponential backoff (`rng() * min(60s, 2s * 2^attempt)`), menghormati `retryAfterMs`, maks 6 percobaan hanya untuk `rate_limit | server | network`.
+  - `pool.ts`: `TaskPool` dengan batas konkurensi ketat (Map 3, Vision 2, Reduce 2, Outline 1), `pause()`, `resume()`, `cancel()` via `AbortController`.
+  - `calibrate.ts`: EMA ($\alpha = 0.2$) disimpan ke `settingsRepo` (`tokenCalibration`).
+  - `cache.ts`: manajemen cache eksplisit + pencatatan batas minimum token per model di Dexie saat HTTP 400 + fallback transparan.
+- **Prompt & Pipeline (`src/ai/prompts/`, `src/ai/pipeline/`):**
+  - Seluruh konstanta prompt disalin persis dari `docs/PROMPT_TEXTS.md` (`PROMPT_VERSION = "2026-10-24.1"`), dilengkapi `fillTemplate` dan builder `REDUCE`/`OUTLINE`.
+  - `vision.ts`: merender halaman `needsVision`/`visionMarked` dari `source.fileBuffer` (atau `page.image`), menyimpan `image` sebagai `ArrayBuffer` dan `visionText` ke Dexie, lalu memicu `recomputeSourcePipelines`.
+  - `map.ts`: kompresi chunk ke `KnowledgeNode[]` dengan kunci cache `chunk.hash + PROMPT_VERSION + mapModel` dan ID node unik per proyek (`${projectId}:${hash12}-${idx}`).
+  - `outline.ts`: penyusunan `Outline` beserta rekonsiliasi deterministik (`reconcileOutline`) untuk membuang ID asing/duplikat dan memasukkan node hilang ke seksi terdekat.
+  - `reduce.ts`: sintesis per seksi dengan urutan `parts` stabil di awal dan volatil di akhir, *repair loop* maks 2x (`REPAIR_SUFFIX`), retry pemotongan 1x (`CONCISE_SUFFIX`, cap $1{,}5\times$), dan penulisan langsung ke Dexie.
+  - `orchestrator.ts`: mesin status task (`pending -> running -> done | error | skipped`), `recoverCrashedTasks()`, jeda otomatis pada `auth`/`quota`, `regenerateSection(sectionId)`, `computePreflightEstimate`, dan pencatatan ledger `usage`.
+- **UI Pengaturan, Prompt, Alur, Hasil & Vision PDF Fix:**
+  - `SettingsModal.tsx`: pengelolaan API key lokal, "Hapus key", "Muat daftar model" (memilih default terbaru otomatis lewat `pickDefaultModels`), peringatan bila model tidak ada di daftar yang dimuat, "Tes koneksi", bahasa keluaran, toggle pembersih/gambar, dan tema.
+  - `PromptPanel.tsx`, `PreflightPanel.tsx`, `PipelinePanel.tsx`, `ResultPreviewPanel.tsx`, serta penyambungan `AccurateTokenButton.tsx` ke `countTokens` dengan pesan inline (tanpa `alert`).
+  - `pdf.ts` & `ingestPipeline.ts`: penyalinan `buffer.slice(0)` sebelum dikirim ke worker `pdfjs`, penyimpanan `fileBuffer` pada `SourceRecord` untuk PDF yang memiliki halaman `needsVision`, penanganan `QuotaExceededError`, dan polyfill `Map.prototype.getOrInsertComputed` untuk `pdfjs-dist` v6.
+  - Skrip manual opsional `scripts/smoke-gemini.mjs` (`npm run smoke:gemini`).
+
 ## Keputusan
 
-- `PageRecord.image` disimpan sebagai `ArrayBuffer` agar round-trip IndexedDB stabil dan lolos uji tanpa bug serialisasi Blob di lingkungan uji.
-- `pdfjs-dist` v6 di lingkungan Node/test memerlukan polyfill `Uint8Array.prototype.toHex` yang disediakan di `src/test-setup.ts`.
-- Recomputing cleaning/dedup/chunking bersifat reaktif saat toggle halaman atau berkas diubah, tanpa perlu membaca atau mengurai ulang berkas sumber dari awal.
+- **Jalur Skema vs Fallback:** `GeminiProvider.generateStructured` selalu mencoba `responseMimeType: 'application/json'` + `responseJsonSchema` terlebih dahulu. Jika endpoint menolak skema dengan HTTP 400, provider otomatis mengulang panggilan sekali dengan `responseMimeType: 'application/json'` tanpa `responseJsonSchema` (menyertakan JSON Schema di akhir prompt) dan mengandalkan validasi Zod serta *repair loop* di `reduce.ts`.
+- **Pemilihan Model Dinamis:** Konstanta di `src/config/models.ts` (`FALLBACK_MAP_MODEL`, `FALLBACK_REDUCE_MODEL`) diberi label belum terverifikasi dan hanya dipakai sebagai fallback awal. Saat pengguna menekan "Muat daftar model", `pickDefaultModels` memilih versi tertinggi dari keluarga `flash`/`lite` untuk Map/Vision dan `pro` untuk Outline/Reduce, serta menampilkan peringatan bila model terpilih tidak ada di daftar akun.
+- **ID Node Unik Lintas Proyek:** Primary key `NodeRecord.id` menggunakan format `${projectId}:${chunkHash.slice(0, 12)}-${idx}` sehingga dua proyek yang berbagi chunk identik tetap mendapat manfaat *cache hit* Map tanpa saling menimpa baris di tabel `nodes`.
 
-## Masalah terbuka
+## Belum Teruji dengan API Sungguhan
 
-- Pengujian Web Worker terisolasi untuk PDF 100+ halaman ditunda hingga tersedia fixture PDF ratusan halaman pada tahap integrasi.
-- Komponen `AccurateTokenButton` telah disiapkan dan akan dihubungkan ke `countTokens` dari AIProvider di Tahap 3.
+- Seluruh 208 pengujian unit dan integrasi dijalankan menggunakan `FakeProvider` dan `fake-indexeddb` tanpa panggilan jaringan sesuai aturan proyek.
+- Panggilan jaringan nyata ke endpoint Google Gemini (`generateContent`, `countTokens`, `models.list`, `caches.create`) belum dijalankan di CI; skrip `npm run smoke:gemini` (`scripts/smoke-gemini.mjs`) telah disediakan untuk diuji manual oleh pengguna dengan `GEMINI_API_KEY`.
 
 ## Langkah berikutnya
 
-Tahap 3: AI Provider interface (`ai/provider.ts`), implementasi `FakeProvider` untuk unit testing pipeline tanpa jaringan, `GeminiProvider` (@google/genai), pool konkurensi (`pool.ts`), retry & backoff (`retry.ts`), kalibrasi token (`calibrate.ts`), dan cache (`cache.ts`).
+Tahap 4: Kompiler DOCX deterministik (`src/docx/compile.ts`, `styles.ts`, `blocks/*.ts`, `options.ts`, `export.ts`) beserta validasi XML menggunakan `jszip` dan `fast-xml-parser`.

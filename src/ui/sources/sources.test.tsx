@@ -16,18 +16,14 @@ describe('UI Source Components', () => {
     expect(screen.getByRole('button', { name: /ambil foto materi/i })).toBeDefined();
   });
 
-  it('renders AccurateTokenButton and alerts when provider not yet configured', () => {
-    let alertCalled = false;
-    window.alert = () => {
-      alertCalled = true;
-    };
-
+  it('renders AccurateTokenButton and shows inline message when API key is not configured', async () => {
     render(<AccurateTokenButton totalEstimatedTokens={1500} />);
 
     const btn = screen.getByRole('button', { name: /hitung akurat/i });
     fireEvent.click(btn);
 
-    expect(alertCalled).toBe(true);
+    const notice = await screen.findByRole('status');
+    expect(notice.textContent).toMatch(/API key belum diatur/i);
   });
 
   it('renders empty state when no sources are present', () => {

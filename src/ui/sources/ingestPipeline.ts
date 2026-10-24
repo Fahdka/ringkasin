@@ -43,7 +43,10 @@ export async function recomputeSourcePipelines(sourceId: string, projectId: stri
   const activePages = pages.filter((p) => p.enabled);
 
   const cleanResult = cleanSource(
-    activePages.map((p) => ({ index: p.index, text: p.rawText })),
+    activePages.map((p) => ({
+      index: p.index,
+      text: p.visionText && p.visionText.trim().length > 0 ? p.visionText : p.rawText,
+    })),
     { dropBibliography },
   );
 
@@ -141,12 +144,13 @@ export async function ingestFile(
   const mimeType = 'type' in file ? file.type : file.mimeType;
   const rawBuffer = 'arrayBuffer' in file ? await file.arrayBuffer() : file.buffer;
   const fileSize = 'size' in file ? file.size : rawBuffer.byteLength;
+  const preservedPdfBuffer = rawBuffer.slice(0);
 
   const imageGrayscale = await settingsRepo.getOr('imageGrayscale', false);
   const imageBoostContrast = await settingsRepo.getOr('imageBoostContrast', false);
 
   const { kind, document, imageBuffer } = await routeAndParseFile(
-    rawBuffer,
+    rawBuffer.slice(0),
     fileName,
     mimeType,
     { grayscale: imageGrayscale, boostContrast: imageBoostContrast },
@@ -156,6 +160,7 @@ export async function ingestFile(
   const sourceId = nanoid();
   const existingSources = await sourcesRepo.listByProject(projectId);
   const order = existingSources.length;
+  const hasVisionPages = document.pages.some((p) => p.needsVision);
 
   const sourceRecord: SourceRecord = {
     id: sourceId,
@@ -169,6 +174,7 @@ export async function ingestFile(
     pageCount: document.pageCount,
     rawTokens: document.rawTokens,
     cleanTokens: document.rawTokens,
+    ...(kind === 'pdf' && hasVisionPages ? { fileBuffer: preservedPdfBuffer } : {}),
     createdAt: Date.now(),
   };
 
@@ -186,10 +192,28 @@ export async function ingestFile(
     tokens: p.tokens,
   }));
 
-  await db.transaction('rw', [db.sources, db.pages], async () => {
-    await sourcesRepo.put(sourceRecord);
-    await pagesRepo.bulkPut(pageRecords);
-  });
+  try {
+    await db.transaction('rw', [db.sources, db.pages], async () => {
+      await sourcesRepo.put(sourceRecord);
+      await pagesRepo.bulkPut(pageRecords);
+    });
+  } catch (err: unknown) {
+    const innerName =
+      typeof err === 'object' && err !== null && 'inner' in err
+        ? (err as { inner?: { name?: string } }).inner?.name
+        : undefined;
+    const isQuota =
+      (err instanceof Error &&
+        (err.name === 'QuotaExceededError' || err.message.includes('QuotaExceededError'))) ||
+      innerName === 'QuotaExceededError';
+    if (isQuota) {
+      throw new Error(
+        'Penyimpanan peramban penuh (QuotaExceededError). Hapus berkas atau proyek lama untuk mengosongkan ruang.',
+        { cause: err },
+      );
+    }
+    throw err;
+  }
 
   await recomputeSourcePipelines(sourceId, projectId);
 
