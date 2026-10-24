@@ -9,6 +9,7 @@ export interface UsageTotals {
   inputTokens: number;
   outputTokens: number;
   cachedTokens: number;
+  thoughtsTokens: number;
   ms: number;
 }
 
@@ -17,6 +18,7 @@ const emptyTotals = (): UsageTotals => ({
   inputTokens: 0,
   outputTokens: 0,
   cachedTokens: 0,
+  thoughtsTokens: 0,
   ms: 0,
 });
 
@@ -45,6 +47,7 @@ export const usageRepo = {
         t.inputTokens += row.inputTokens;
         t.outputTokens += row.outputTokens;
         t.cachedTokens += row.cachedTokens;
+        t.thoughtsTokens += row.thoughtsTokens ?? 0;
         t.ms += row.ms;
       });
     return totals;

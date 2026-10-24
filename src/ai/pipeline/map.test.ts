@@ -1,10 +1,12 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { OUTPUT_CAPS, THINKING_CONFIG_BY_PHASE } from '../../config/limits';
 import { db } from '../../db/db';
 import { nodesRepo } from '../../db/repos';
 import type { ChunkRecord } from '../../db/types';
 import { FakeProvider } from '../fake';
 import { PROMPT_VERSION } from '../prompts';
+import { ProviderError } from '../provider';
 import { runMapForChunk } from './map';
 
 describe('Map phase & cross-project cache isolation', () => {
@@ -122,6 +124,73 @@ describe('Map phase & cross-project cache isolation', () => {
     expect(nodesB[0]?.id).toBe('proj-B:112233445566-0');
     expect(nodesA[0]?.sourceId).toBe('src-A');
     expect(nodesB[0]?.sourceId).toBe('src-B');
+  });
+
+  it('sends thinkingConfig for Map and retries truncation with high thoughtsTokenCount once at 1.5x output cap before throwing detailed error', async () => {
+    const provider = new FakeProvider();
+    const firstTruncationErr = new ProviderError(
+      'truncated',
+      'Keluaran model terpotong karena mencapai batas token maksimum (MAX_TOKENS) (thoughtsTokenCount: 1450, candidatesTokenCount: 50).',
+      200,
+      undefined,
+      {
+        httpStatus: 200,
+        finishReason: 'MAX_TOKENS',
+        promptTokenCount: 320,
+        candidatesTokenCount: 50,
+        thoughtsTokenCount: 1450,
+        model: 'gemini-3.5-flash-lite',
+        modePath: 'schema',
+        requestChars: 980,
+      },
+    );
+    const secondTruncationErr = new ProviderError(
+      'truncated',
+      'Keluaran model terpotong karena mencapai batas token maksimum (MAX_TOKENS) (thoughtsTokenCount: 4900, candidatesTokenCount: 422).',
+      200,
+      undefined,
+      {
+        httpStatus: 200,
+        finishReason: 'MAX_TOKENS',
+        promptTokenCount: 350,
+        candidatesTokenCount: 422,
+        thoughtsTokenCount: 4900,
+        model: 'gemini-3.5-flash-lite',
+        modePath: 'schema',
+        requestChars: 1120,
+      },
+    );
+
+    provider.enqueueError(firstTruncationErr);
+    provider.enqueueError(secondTruncationErr);
+
+    const chunk = makeChunk('proj-trunc', 'src-trunc', '99887766554433221100aabbccddeeff');
+
+    let caught: ProviderError | undefined;
+    try {
+      await runMapForChunk({
+        chunk,
+        model: 'gemini-3.5-flash-lite',
+        provider,
+      });
+    } catch (err: unknown) {
+      caught = err as ProviderError;
+    }
+
+    // Must have called generateStructured twice: initial + 1x truncation retry with 1.5x cap
+    expect(provider.callCount('generateStructured')).toBe(2);
+    const call1 = provider.calls[0]!;
+    const call2 = provider.calls[1]!;
+
+    expect(call1.thinkingConfig).toEqual(THINKING_CONFIG_BY_PHASE.map);
+    expect(call1.maxOutputTokens).toBe(OUTPUT_CAPS.effectiveMaxOutputTokens.map);
+    expect(call2.maxOutputTokens).toBe(
+      Math.round(OUTPUT_CAPS.effectiveMaxOutputTokens.map * OUTPUT_CAPS.truncationRetryFactor),
+    );
+
+    expect(caught?.kind).toBe('truncated');
+    expect(caught?.diagnostics?.thoughtsTokenCount).toBe(4900);
+    expect(caught?.diagnostics?.finishReason).toBe('MAX_TOKENS');
   });
 });
 

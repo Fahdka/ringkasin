@@ -40,6 +40,8 @@ import {
   type GenerateRequest,
   type GenerateResult,
   type Part,
+  type RequestModePath,
+  type TaskDiagnostics,
   type TextRequest,
   type Usage,
 } from '../provider';
@@ -313,6 +315,7 @@ function createManagedProvider(args: {
       inputTokens: usage.inputTokens,
       outputTokens: usage.outputTokens,
       cachedTokens: usage.cachedTokens,
+      thoughtsTokens: usage.thoughtsTokens ?? 0,
       ms,
       at: Date.now(),
     });
@@ -341,6 +344,7 @@ function createManagedProvider(args: {
         kind: error.kind,
         status: error.status,
         message: error.message,
+        diagnostics: error.diagnostics,
       });
     }
   };
@@ -405,6 +409,33 @@ function createManagedProvider(args: {
     listModels: () => base.listModels(),
     ...(base.createCache ? { createCache: (cArgs) => base.createCache!(cArgs) } : {}),
     ...(base.deleteCache ? { deleteCache: (name) => base.deleteCache!(name) } : {}),
+  };
+}
+
+function buildTaskDiagnosticsFromError(
+  err: unknown,
+  model: string,
+  defaultModePath: RequestModePath,
+  requestChars?: number,
+): TaskDiagnostics {
+  const message = redactApiKey(err instanceof Error ? err.message : String(err));
+  if (err instanceof ProviderError) {
+    return {
+      ...(err.status !== undefined ? { httpStatus: err.status } : {}),
+      apiMessage: message,
+      model,
+      modePath: defaultModePath,
+      ...(requestChars !== undefined ? { requestChars } : {}),
+      at: Date.now(),
+      ...err.diagnostics,
+    };
+  }
+  return {
+    apiMessage: message,
+    model,
+    modePath: defaultModePath,
+    ...(requestChars !== undefined ? { requestChars } : {}),
+    at: Date.now(),
   };
 }
 
@@ -662,7 +693,8 @@ export class PipelineOrchestrator {
                 const message = redactApiKey(
                   err instanceof Error ? err.message : String(err),
                 );
-                await tasksRepo.setStatus(task.id, 'error', message, taskLabel);
+                const diag = buildTaskDiagnosticsFromError(err, visionModel, 'text');
+                await tasksRepo.setStatus(task.id, 'error', message, taskLabel, diag);
                 skippedVisionLabels.push(`hal. ${page.index} (${sourceName})`);
               }
             });
@@ -754,7 +786,13 @@ export class PipelineOrchestrator {
                 const message = redactApiKey(
                   err instanceof Error ? err.message : String(err),
                 );
-                await tasksRepo.setStatus(task.id, 'error', message, taskLabel);
+                const diag = buildTaskDiagnosticsFromError(
+                  err,
+                  mapModel,
+                  'schema',
+                  chunk.text.length,
+                );
+                await tasksRepo.setStatus(task.id, 'error', message, taskLabel, diag);
               }
             });
           }),
@@ -826,7 +864,8 @@ export class PipelineOrchestrator {
               throw err;
             }
             const message = redactApiKey(err instanceof Error ? err.message : String(err));
-            await tasksRepo.setStatus(outlineTask.id, 'error', message, outlineLabel);
+            const diag = buildTaskDiagnosticsFromError(err, reduceModel, 'schema');
+            await tasksRepo.setStatus(outlineTask.id, 'error', message, outlineLabel, diag);
             throw err;
           }
         });
@@ -927,7 +966,8 @@ export class PipelineOrchestrator {
                 throw err;
               }
               const message = redactApiKey(err instanceof Error ? err.message : String(err));
-              await tasksRepo.setStatus(task.id, 'error', message, taskLabel);
+              const diag = buildTaskDiagnosticsFromError(err, reduceModel, 'schema');
+              await tasksRepo.setStatus(task.id, 'error', message, taskLabel, diag);
             }
           });
         }),
@@ -1031,16 +1071,28 @@ export async function regenerateSection(options: RegenerateSectionOptions): Prom
     await tasksRepo.setStatus(task.id, 'done', undefined, taskLabel);
   } catch (err: unknown) {
     const message = redactApiKey(err instanceof Error ? err.message : String(err));
-    await tasksRepo.setStatus(task.id, 'error', message, taskLabel);
+    const diag = buildTaskDiagnosticsFromError(err, reduceModel, 'schema');
+    await tasksRepo.setStatus(task.id, 'error', message, taskLabel, diag);
     throw err;
   }
 }
 
 /**
- * Resets a single failed task back to `pending` (`error -> pending` manual retry).
+ * Resets a single failed task back to `pending` (`error -> pending` manual retry) and clears its attempt counter.
  */
 export async function resetTaskToPending(taskId: string): Promise<void> {
   await tasksRepo.setStatus(taskId, 'pending');
+}
+
+/**
+ * Resets all tasks in a phase back to `pending` with `attempts = 0` ("Ulangi fase ini").
+ * Existing Map nodes in Dexie are preserved so cached chunks do not re-call the API.
+ */
+export async function resetPhaseToPending(
+  projectId: string,
+  phase: TaskPhase,
+): Promise<number> {
+  return tasksRepo.resetPhaseTasks(projectId, phase);
 }
 
 export const defaultOrchestrator = new PipelineOrchestrator();

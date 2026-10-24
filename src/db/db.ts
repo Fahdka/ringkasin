@@ -68,6 +68,13 @@ export async function recoverCrashedTasks(database: RingkasinDB = db): Promise<n
     .equals('running')
     .modify((task) => {
       task.status = 'pending';
+      task.attempts = 0;
+      delete task.error;
+      delete task.retryUntil;
+      delete task.lastErrorKind;
+      delete task.lastErrorStatus;
+      delete task.lastErrorMessage;
+      delete task.diagnostics;
       task.updatedAt = now;
     });
 }

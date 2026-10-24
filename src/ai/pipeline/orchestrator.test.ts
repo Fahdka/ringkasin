@@ -21,6 +21,8 @@ import {
   computePreflightEstimate,
   PipelineOrchestrator,
   regenerateSection,
+  resetPhaseToPending,
+  resetTaskToPending,
 } from './orchestrator';
 import { MISSING_PDF_BUFFER_MESSAGE } from './vision';
 
@@ -527,6 +529,84 @@ describe('PipelineOrchestrator & resilience', () => {
     for (const t of tasks) {
       expect(JSON.stringify(t)).not.toContain(secretKey);
     }
+  });
+
+  it('sends phase-specific thinkingConfig (Vision/Map/Outline=0, Reduce=1024), records thoughtsTokens in ledger, and resets attempt counters on task/phase reset', async () => {
+    await seedSourceAndChunks('src-think', 1, 1);
+
+    const provider = new FakeProvider();
+    provider.enqueueStructured(
+      { nodes: [makeNodePayload('Topik Thinking')] },
+      { inputTokens: 300, outputTokens: 120, cachedTokens: 0, thoughtsTokens: 45 },
+    );
+    provider.enqueueStructured(
+      {
+        sections: [
+          {
+            title: 'Bab Thinking',
+            nodeIds: ['placeholder-reconciled'],
+          },
+        ],
+      },
+      { inputTokens: 200, outputTokens: 80, cachedTokens: 0, thoughtsTokens: 20 },
+    );
+    provider.enqueueStructured(makeSectionPayload('Bab Thinking'), {
+      inputTokens: 500,
+      outputTokens: 600,
+      cachedTokens: 0,
+      thoughtsTokens: 310,
+    });
+
+    const orchestrator = new PipelineOrchestrator();
+    await orchestrator.run({
+      projectId,
+      provider,
+    });
+
+    const structuredCalls = provider.calls.filter((c) => c.method === 'generateStructured');
+    expect(structuredCalls).toHaveLength(3);
+
+    expect(structuredCalls[0]!.thinkingConfig).toEqual({ thinkingBudget: 0 });
+    expect(structuredCalls[1]!.thinkingConfig).toEqual({ thinkingBudget: 0 });
+    expect(structuredCalls[2]!.thinkingConfig).toEqual({ thinkingBudget: 1024 });
+
+    const ledger = await usageRepo.totalsByPhase(projectId);
+    expect(ledger.map.thoughtsTokens).toBe(45);
+    expect(ledger.outline.thoughtsTokens).toBe(20);
+    expect(ledger.reduce.thoughtsTokens).toBe(310);
+
+    // Simulate a task with attempts = 3 and diagnostics, then reset via resetTaskToPending and resetPhaseToPending
+    const mapTaskId = buildTaskId(projectId, 'map', 'src-think-c1');
+    await tasksRepo.recordRetry(mapTaskId, {
+      attempt: 2,
+      waitMs: 5000,
+      kind: 'server',
+      status: 503,
+      message: '503 Service Unavailable',
+    });
+    const beforeReset = await tasksRepo.get(mapTaskId);
+    expect(beforeReset?.attempts).toBeGreaterThanOrEqual(3);
+
+    await resetTaskToPending(mapTaskId);
+    const afterSingleReset = await tasksRepo.get(mapTaskId);
+    expect(afterSingleReset?.status).toBe('pending');
+    expect(afterSingleReset?.attempts).toBe(0);
+    expect(afterSingleReset?.lastErrorKind).toBeUndefined();
+
+    // Also test resetPhaseToPending ("Ulangi fase ini")
+    await tasksRepo.setStatus(mapTaskId, 'running');
+    await tasksRepo.setStatus(mapTaskId, 'error', 'Gagal uji', 'Map, chunk 1 (hal. 1-1)', {
+      httpStatus: 400,
+      googleStatus: 'INVALID_ARGUMENT',
+      apiMessage: 'Bad request',
+    });
+    const countReset = await resetPhaseToPending(projectId, 'map');
+    expect(countReset).toBe(1);
+    const afterPhaseReset = await tasksRepo.get(mapTaskId);
+    expect(afterPhaseReset?.status).toBe('pending');
+    expect(afterPhaseReset?.attempts).toBe(0);
+    expect(afterPhaseReset?.error).toBeUndefined();
+    expect(afterPhaseReset?.diagnostics).toBeUndefined();
   });
 });
 

@@ -2,8 +2,12 @@ import React, { useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
+  Copy,
   EyeOff,
   Loader2,
   MinusCircle,
@@ -17,12 +21,13 @@ import { GeminiProvider } from '../../ai/gemini';
 import {
   computePreflightEstimate,
   defaultOrchestrator,
+  resetPhaseToPending,
   resetTaskToPending,
   type OrchestratorState,
   type PreflightEstimate,
 } from '../../ai/pipeline/orchestrator';
 import { disableVisionPageAndSkipTask } from '../../ai/pipeline/vision';
-import type { AIProvider } from '../../ai/provider';
+import { redactApiKey, type AIProvider, type RequestModePath } from '../../ai/provider';
 import {
   FALLBACK_FREE_MAP_MODEL,
   FALLBACK_MAP_MODEL,
@@ -163,6 +168,34 @@ export function resolveTaskDisplayLabel(
   }
 }
 
+function formatModePathLabel(modePath?: RequestModePath): string {
+  if (modePath === 'schema') return 'skema (responseJsonSchema)';
+  if (modePath === 'json_fallback') return 'fallback JSON (tanpa responseJsonSchema)';
+  if (modePath === 'text') return 'teks';
+  return '-';
+}
+
+export function formatTaskDiagnosticsText(task: TaskRecord): string {
+  const d = task.diagnostics;
+  const lines: string[] = [
+    `Task: ${task.label ?? task.refId} (${task.id})`,
+    `Fase: ${task.phase}`,
+    `Percobaan: ${task.attempts}`,
+    `Model: ${d?.model ?? '-'}`,
+    `Jalur: ${formatModePathLabel(d?.modePath)}`,
+    `Status HTTP: ${d?.httpStatus ?? task.lastErrorStatus ?? '-'}`,
+    `Status/Kode Google: ${d?.googleStatus ?? task.lastErrorKind ?? '-'}`,
+    `finishReason: ${d?.finishReason ?? '-'}`,
+    `usageMetadata: promptTokenCount=${d?.promptTokenCount ?? 0}, candidatesTokenCount=${d?.candidatesTokenCount ?? 0}, thoughtsTokenCount=${d?.thoughtsTokenCount ?? 0}`,
+    `Ukuran permintaan: ${d?.requestChars !== undefined ? `${d.requestChars} karakter` : '-'}`,
+    `Pesan API: ${redactApiKey(d?.apiMessage ?? task.error ?? '-')}`,
+  ];
+  if (d?.fallbackApiMessage) {
+    lines.push(`Pesan Fallback JSON: ${redactApiKey(d.fallbackApiMessage)}`);
+  }
+  return redactApiKey(lines.join('\n'));
+}
+
 export const TaskStatusChip: React.FC<{
   status: TaskStatus;
   onRetry?: () => void;
@@ -223,6 +256,8 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
   );
   const [inlineError, setInlineError] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [expandedDiagnosticsIds, setExpandedDiagnosticsIds] = useState<Record<string, boolean>>({});
+  const [copiedTaskId, setCopiedTaskId] = useState<string | null>(null);
 
   useEffect(() => {
     return defaultOrchestrator.subscribe(setOrchState);
@@ -303,6 +338,31 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
   const handleDisableVisionPage = async (task: TaskRecord) => {
     setInlineError(null);
     await disableVisionPageAndSkipTask(task.id, task.refId);
+  };
+
+  const handleResetPhase = async (phase: TaskPhase) => {
+    setInlineError(null);
+    await resetPhaseToPending(projectId, phase);
+  };
+
+  const toggleDiagnostics = (taskId: string) => {
+    setExpandedDiagnosticsIds((prev) => ({
+      ...prev,
+      [taskId]: !prev[taskId],
+    }));
+  };
+
+  const handleCopyDiagnostics = async (task: TaskRecord) => {
+    const text = formatTaskDiagnosticsText(task);
+    try {
+      await navigator.clipboard?.writeText(text);
+    } catch {
+      // Clipboard may be unavailable in some environments
+    }
+    setCopiedTaskId(task.id);
+    setTimeout(() => {
+      setCopiedTaskId((curr) => (curr === task.id ? null : curr));
+    }, 1500);
   };
 
   return (
@@ -414,12 +474,26 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
               key={phase}
               className="bg-surface border border-line rounded-md p-3.5 space-y-2.5"
             >
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[13px] font-semibold text-fg">{PHASE_TITLES[phase]}</span>
-                <span className="text-[12px] font-mono text-muted tabular-nums">
-                  {doneCount} / {totalCount} tugas selesai
-                  {skippedCount > 0 ? ` (${skippedCount} dilewati)` : ''}
-                </span>
+                <div className="flex items-center gap-2">
+                  {phaseTasks.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleResetPhase(phase)}
+                      disabled={orchState.isRunning}
+                      aria-label={`Ulangi fase ini (${phase})`}
+                      className="h-7 px-2.5 rounded border border-line bg-app hover:bg-surface text-[11px] font-medium text-fg inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <RotateCcw size={11} />
+                      <span>Ulangi fase ini</span>
+                    </button>
+                  )}
+                  <span className="text-[12px] font-mono text-muted tabular-nums">
+                    {doneCount} / {totalCount} tugas selesai
+                    {skippedCount > 0 ? ` (${skippedCount} dilewati)` : ''}
+                  </span>
+                </div>
               </div>
 
               {phase === 'vision' && orchState.visionSkippedSummary && (
@@ -446,6 +520,9 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                         ? Math.ceil((task.retryUntil - nowTick) / 1000)
                         : null;
 
+                    const isTransientNetworkOrServer =
+                      task.lastErrorKind === 'server' || task.lastErrorKind === 'network';
+
                     const retryDetailParts: string[] = [];
                     if (task.lastErrorKind) {
                       retryDetailParts.push(
@@ -455,63 +532,166 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                       );
                     }
                     if (task.lastErrorMessage) {
-                      retryDetailParts.push(task.lastErrorMessage);
+                      retryDetailParts.push(redactApiKey(task.lastErrorMessage));
+                    } else if (isTransientNetworkOrServer) {
+                      retryDetailParts.push('Gangguan sementara');
                     }
                     const retryReasonText =
                       retryDetailParts.length > 0
                         ? retryDetailParts.join(': ')
-                        : task.error ?? 'Gangguan sementara';
+                        : redactApiKey(task.error ?? '');
+
+                    const showRetryBadge =
+                      (task.status === 'running' || task.status === 'error') &&
+                      task.attempts > 1 &&
+                      retryReasonText.length > 0;
+
+                    const isDiagExpanded = Boolean(expandedDiagnosticsIds[task.id]);
+                    const diag = task.diagnostics;
 
                     return (
                       <li
                         key={task.id}
-                        className="py-2 flex flex-wrap items-center justify-between gap-2 text-[12px]"
+                        className="py-2 flex flex-col gap-1.5 text-[12px]"
                       >
-                        <div className="flex flex-col gap-0.5 min-w-0 flex-1">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span
-                              title={task.refId}
-                              className="font-medium text-fg truncate max-w-[340px]"
-                            >
-                              {displayLabel}
-                            </span>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-col gap-0.5 min-w-0 flex-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span
+                                title={task.refId}
+                                className="font-medium text-fg truncate max-w-[340px]"
+                              >
+                                {displayLabel}
+                              </span>
 
-                            {task.attempts > 1 && (
-                              <span className="text-[11px] font-mono text-status-warning">
-                                (percobaan #{task.attempts} — {retryReasonText}
-                                {taskWaitSec !== null && taskWaitSec > 0
-                                  ? ` • menunggu ${taskWaitSec} dtk`
-                                  : ''}
-                                )
+                              {showRetryBadge && (
+                                <span className="text-[11px] font-mono text-status-warning">
+                                  (percobaan #{task.attempts} — {retryReasonText}
+                                  {taskWaitSec !== null && taskWaitSec > 0
+                                    ? ` • menunggu ${taskWaitSec} dtk`
+                                    : ''}
+                                  )
+                                </span>
+                              )}
+                            </div>
+
+                            {task.error && (
+                              <span className="text-[11px] text-status-error">
+                                {redactApiKey(task.error)}
                               </span>
                             )}
                           </div>
 
-                          {task.error && (
-                            <span className="text-[11px] text-status-error">
-                              {task.error}
-                            </span>
-                          )}
+                          <div className="flex items-center gap-2 shrink-0">
+                            {task.status === 'error' && (
+                              <button
+                                type="button"
+                                onClick={() => toggleDiagnostics(task.id)}
+                                aria-expanded={isDiagExpanded}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium text-muted hover:text-fg bg-app border border-line transition-colors"
+                              >
+                                {isDiagExpanded ? (
+                                  <ChevronDown size={11} />
+                                ) : (
+                                  <ChevronRight size={11} />
+                                )}
+                                <span>Detail teknis</span>
+                              </button>
+                            )}
+
+                            {task.phase === 'vision' && task.status === 'error' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleDisableVisionPage(task)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium text-fg bg-app border border-line hover:bg-surface transition-colors"
+                              >
+                                <EyeOff size={11} />
+                                <span>Matikan halaman ini</span>
+                              </button>
+                            )}
+
+                            <TaskStatusChip
+                              status={task.status}
+                              taskLabel={`${displayLabel} (${task.refId})`}
+                              onRetry={() => void handleRetryTask(task)}
+                            />
+                          </div>
                         </div>
 
-                        <div className="flex items-center gap-2 shrink-0">
-                          {task.phase === 'vision' && task.status === 'error' && (
-                            <button
-                              type="button"
-                              onClick={() => void handleDisableVisionPage(task)}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium text-fg bg-app border border-line hover:bg-surface transition-colors"
-                            >
-                              <EyeOff size={11} />
-                              <span>Matikan halaman ini</span>
-                            </button>
-                          )}
-
-                          <TaskStatusChip
-                            status={task.status}
-                            taskLabel={`${displayLabel} (${task.refId})`}
-                            onRetry={() => void handleRetryTask(task)}
-                          />
-                        </div>
+                        {task.status === 'error' && isDiagExpanded && (
+                          <div className="p-2.5 rounded border border-line bg-app font-mono text-[11px] text-fg space-y-1.5">
+                            <div className="flex items-center justify-between gap-2 pb-1 border-b border-line/60">
+                              <span className="font-semibold text-muted">
+                                Diagnostik Teknis (Tersanitasi)
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyDiagnostics(task)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-line bg-surface hover:bg-app text-[11px] font-sans font-medium text-fg"
+                              >
+                                {copiedTaskId === task.id ? (
+                                  <>
+                                    <Check size={11} className="text-status-done" />
+                                    <span>Tersalin</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy size={11} />
+                                    <span>Salin detail</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-0.5">
+                              <div>
+                                <span className="text-muted">Model: </span>
+                                <span>{diag?.model ?? '-'}</span>
+                              </div>
+                              <div>
+                                <span className="text-muted">Jalur: </span>
+                                <span>{formatModePathLabel(diag?.modePath)}</span>
+                              </div>
+                              <div>
+                                <span className="text-muted">Status HTTP: </span>
+                                <span>{diag?.httpStatus ?? task.lastErrorStatus ?? '-'}</span>
+                              </div>
+                              <div>
+                                <span className="text-muted">Status Google: </span>
+                                <span>{diag?.googleStatus ?? task.lastErrorKind ?? '-'}</span>
+                              </div>
+                              <div>
+                                <span className="text-muted">finishReason: </span>
+                                <span>{diag?.finishReason ?? '-'}</span>
+                              </div>
+                              <div>
+                                <span className="text-muted">Ukuran permintaan: </span>
+                                <span>
+                                  {diag?.requestChars !== undefined
+                                    ? `${formatNumber(diag.requestChars)} karakter`
+                                    : '-'}
+                                </span>
+                              </div>
+                              <div className="sm:col-span-2">
+                                <span className="text-muted">usageMetadata: </span>
+                                <span>
+                                  promptTokenCount={diag?.promptTokenCount ?? 0},{' '}
+                                  candidatesTokenCount={diag?.candidatesTokenCount ?? 0},{' '}
+                                  thoughtsTokenCount={diag?.thoughtsTokenCount ?? 0}
+                                </span>
+                              </div>
+                              <div className="sm:col-span-2 break-words">
+                                <span className="text-muted">Pesan API: </span>
+                                <span>{redactApiKey(diag?.apiMessage ?? task.error ?? '-')}</span>
+                              </div>
+                              {diag?.fallbackApiMessage && (
+                                <div className="sm:col-span-2 break-words">
+                                  <span className="text-muted">Pesan Fallback JSON: </span>
+                                  <span>{redactApiKey(diag.fallbackApiMessage)}</span>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )}
                       </li>
                     );
                   })}
@@ -550,6 +730,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                 <th className="py-1.5 px-3 font-medium text-right">Panggilan</th>
                 <th className="py-1.5 px-3 font-medium text-right">Token Masuk</th>
                 <th className="py-1.5 px-3 font-medium text-right">Token Keluar</th>
+                <th className="py-1.5 px-3 font-medium text-right">Token Thinking</th>
                 <th className="py-1.5 px-3 font-medium text-right">Token Cache</th>
                 <th className="py-1.5 pl-3 font-medium text-right">Waktu</th>
               </tr>
@@ -561,6 +742,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                   inputTokens: 0,
                   outputTokens: 0,
                   cachedTokens: 0,
+                  thoughtsTokens: 0,
                   ms: 0,
                 };
                 return (
@@ -569,6 +751,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                     <td className="py-1.5 px-3 text-right">{row.calls}</td>
                     <td className="py-1.5 px-3 text-right">{formatNumber(row.inputTokens)}</td>
                     <td className="py-1.5 px-3 text-right">{formatNumber(row.outputTokens)}</td>
+                    <td className="py-1.5 px-3 text-right">{formatNumber(row.thoughtsTokens)}</td>
                     <td className="py-1.5 px-3 text-right">{formatNumber(row.cachedTokens)}</td>
                     <td className="py-1.5 pl-3 font-right text-right">
                       {(row.ms / 1000).toFixed(1)} dtk

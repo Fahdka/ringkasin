@@ -1,11 +1,11 @@
 import type { z } from 'zod';
 import { Outline, toGeminiJsonSchema } from '../../ast/schema';
-import { OUTPUT_CAPS, REDUCE_LIMITS } from '../../config/limits';
+import { OUTPUT_CAPS, REDUCE_LIMITS, RETRY, THINKING_CONFIG_BY_PHASE } from '../../config/limits';
 import { outlinesRepo } from '../../db/repos';
 import type { NodeRecord, OutlineRecord, OutlineSection } from '../../db/types';
 import { estimateTokens } from '../../lib/tokens';
-import { buildOutlineSystemPrompt } from '../prompts';
-import type { AIProvider, Usage } from '../provider';
+import { buildOutlineSystemPrompt, CONCISE_SUFFIX } from '../prompts';
+import { ProviderError, type AIProvider, type Part, type Usage } from '../provider';
 
 const OUTLINE_JSON_SCHEMA = toGeminiJsonSchema(Outline);
 
@@ -194,18 +194,49 @@ export async function runOutlinePhase(args: RunOutlineArgs): Promise<RunOutlineR
     outputLang,
   });
 
-  const response = await provider.generateStructured({
-    model,
-    system,
-    parts: [{ kind: 'text', text: JSON.stringify(indexItems) }],
-    schema: Outline,
-    jsonSchema: OUTLINE_JSON_SCHEMA,
-    maxOutputTokens: OUTPUT_CAPS.mapTokens,
-    temperature: 0.2,
-    signal,
-  });
+  let truncationRetries = 0;
+  let maxOutputTokens: number = OUTPUT_CAPS.effectiveMaxOutputTokens.outline;
+  let responseData: z.infer<typeof Outline>;
+  const totalUsage: Usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, thoughtsTokens: 0 };
 
-  const reconciled = reconcileOutline(response.data, nodes);
+  while (true) {
+    const parts: Part[] = [{ kind: 'text', text: JSON.stringify(indexItems) }];
+    if (truncationRetries > 0) {
+      parts.push({ kind: 'text', text: CONCISE_SUFFIX });
+    }
+
+    try {
+      const response = await provider.generateStructured({
+        model,
+        system,
+        parts,
+        schema: Outline,
+        jsonSchema: OUTLINE_JSON_SCHEMA,
+        maxOutputTokens,
+        temperature: 0.2,
+        thinkingConfig: THINKING_CONFIG_BY_PHASE.outline,
+        signal,
+      });
+      responseData = response.data;
+      totalUsage.inputTokens += response.usage.inputTokens;
+      totalUsage.outputTokens += response.usage.outputTokens;
+      totalUsage.cachedTokens += response.usage.cachedTokens;
+      totalUsage.thoughtsTokens =
+        (totalUsage.thoughtsTokens ?? 0) + (response.usage.thoughtsTokens ?? 0);
+      break;
+    } catch (err: unknown) {
+      if (err instanceof ProviderError && err.kind === 'truncated') {
+        if (truncationRetries < RETRY.maxTruncationRetries) {
+          truncationRetries += 1;
+          maxOutputTokens = Math.round(maxOutputTokens * OUTPUT_CAPS.truncationRetryFactor);
+          continue;
+        }
+      }
+      throw err;
+    }
+  }
+
+  const reconciled = reconcileOutline(responseData, nodes);
   const outlineRecord: OutlineRecord = {
     projectId,
     sections: reconciled.sections,
@@ -217,7 +248,7 @@ export async function runOutlinePhase(args: RunOutlineArgs): Promise<RunOutlineR
   return {
     outline: outlineRecord,
     warnings: reconciled.warnings,
-    usage: response.usage,
+    usage: totalUsage,
   };
 }
 

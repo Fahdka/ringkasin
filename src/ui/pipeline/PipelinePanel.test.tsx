@@ -269,5 +269,84 @@ describe('PipelinePanel, PreflightPanel & SettingsModal UI', () => {
       expect(srcAfter?.fileBuffer).toBeUndefined();
     });
   });
+
+  it('hides stale retry counter on pending tasks, expands sanitized "Detail teknis" without API key, and resets phase via "Ulangi fase ini"', async () => {
+    const secretKey = 'AIzaSySecretKeyInUiDiagnostics123456';
+
+    // Task 1: failed Map task with technical diagnostics (containing a secret key that must be redacted)
+    await tasksRepo.put({
+      id: `${projectId}:map:c1`,
+      projectId,
+      phase: 'map',
+      status: 'error',
+      refId: 'c1',
+      label: 'Map, chunk 1 (hal. 1-19)',
+      attempts: 2,
+      error: `Keluaran model terpotong karena mencapai batas token maksimum (MAX_TOKENS). key=${secretKey}`,
+      diagnostics: {
+        httpStatus: 200,
+        googleStatus: 'OK',
+        apiMessage: `MAX_TOKENS pada panggilan dengan key=${secretKey}`,
+        finishReason: 'MAX_TOKENS',
+        promptTokenCount: 1050,
+        candidatesTokenCount: 80,
+        thoughtsTokenCount: 1420,
+        model: 'gemini-3.5-flash-lite',
+        modePath: 'json_fallback',
+        requestChars: 4200,
+      },
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    // Task 2: pending Map task that had a leftover attempts=2 from an earlier run -> must NOT display "percobaan #2"
+    await tasksRepo.put({
+      id: `${projectId}:map:c2`,
+      projectId,
+      phase: 'map',
+      status: 'pending',
+      refId: 'c2',
+      label: 'Map, chunk 2 (hal. 20-20)',
+      attempts: 2,
+      lastErrorKind: 'server',
+      lastErrorMessage: 'Gangguan lama',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    const provider = new FakeProvider();
+    render(<PipelinePanel projectId={projectId} providerOverride={provider} />);
+
+    // Pending task c2 is visible as "Menunggu" and does NOT show "Gangguan lama"
+    expect(await screen.findByText('Map, chunk 2 (hal. 20-20)')).toBeInTheDocument();
+    expect(screen.queryByText(/Gangguan lama/i)).not.toBeInTheDocument();
+
+    // Open "Detail teknis" on failed task c1
+    const detailBtn = screen.getByRole('button', { name: /detail teknis/i });
+    fireEvent.click(detailBtn);
+
+    expect(await screen.findByText(/thoughtsTokenCount=1420/i)).toBeInTheDocument();
+    expect(screen.getByText(/fallback JSON/i)).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(secretKey);
+
+    // Click "Salin detail"
+    const copyBtn = screen.getByRole('button', { name: /salin detail/i });
+    fireEvent.click(copyBtn);
+    expect(await screen.findByText(/tersalin/i)).toBeInTheDocument();
+
+    // Click "Ulangi fase ini (map)" -> resets both c1 and c2 to pending with attempts = 0
+    const resetPhaseBtn = screen.getByRole('button', { name: /ulangi fase ini \(map\)/i });
+    fireEvent.click(resetPhaseBtn);
+
+    await waitFor(async () => {
+      const c1 = await tasksRepo.get(`${projectId}:map:c1`);
+      const c2 = await tasksRepo.get(`${projectId}:map:c2`);
+      expect(c1?.status).toBe('pending');
+      expect(c1?.attempts).toBe(0);
+      expect(c1?.diagnostics).toBeUndefined();
+      expect(c2?.status).toBe('pending');
+      expect(c2?.attempts).toBe(0);
+    });
+  });
 });
 

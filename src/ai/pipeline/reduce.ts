@@ -1,6 +1,6 @@
 import { newId } from '../../ast/ids';
 import { SectionOutput, toGeminiJsonSchema, type StoredBlock } from '../../ast/schema';
-import { OUTPUT_CAPS, RETRY } from '../../config/limits';
+import { OUTPUT_CAPS, RETRY, THINKING_CONFIG_BY_PHASE } from '../../config/limits';
 import { getPreset, type Density, type PresetId } from '../../config/presets';
 import { sectionsRepo } from '../../db/repos';
 import type { NodeRecord, OutlineSection, SectionRecord } from '../../db/types';
@@ -140,9 +140,9 @@ export async function runReduceForSection(
 
   let repairAttempts = 0;
   let truncationRetries = 0;
-  let maxOutputTokens: number = OUTPUT_CAPS.reduceTokens;
+  let maxOutputTokens: number = OUTPUT_CAPS.effectiveMaxOutputTokens.reduce;
   const suffixParts: Part[] = [];
-  const totalUsage: Usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+  const totalUsage: Usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, thoughtsTokens: 0 };
 
   while (true) {
     const requestParts: Part[] = [...stableParts, volatilePart, ...suffixParts];
@@ -157,6 +157,7 @@ export async function runReduceForSection(
         jsonSchema: SECTION_JSON_SCHEMA,
         maxOutputTokens,
         temperature: 0.2,
+        thinkingConfig: THINKING_CONFIG_BY_PHASE.reduce,
         signal: args.signal,
         cacheName,
       });
@@ -165,6 +166,8 @@ export async function runReduceForSection(
       totalUsage.inputTokens += response.usage.inputTokens;
       totalUsage.outputTokens += response.usage.outputTokens;
       totalUsage.cachedTokens += response.usage.cachedTokens;
+      totalUsage.thoughtsTokens =
+        (totalUsage.thoughtsTokens ?? 0) + (response.usage.thoughtsTokens ?? 0);
       await args.onCallCompleted?.(response.usage, elapsed);
 
       const blocks: StoredBlock[] = response.data.blocks.map((b) => ({
@@ -217,9 +220,7 @@ export async function runReduceForSection(
       if (err instanceof ProviderError && err.kind === 'truncated') {
         if (truncationRetries < RETRY.maxTruncationRetries) {
           truncationRetries += 1;
-          maxOutputTokens = Math.round(
-            OUTPUT_CAPS.reduceTokens * OUTPUT_CAPS.truncationRetryFactor,
-          );
+          maxOutputTokens = Math.round(maxOutputTokens * OUTPUT_CAPS.truncationRetryFactor);
           suffixParts.length = 0;
           suffixParts.push({ kind: 'text', text: CONCISE_SUFFIX });
           continue;

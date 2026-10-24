@@ -6,6 +6,7 @@ import {
   type GenerateResult,
   type Part,
   type TextRequest,
+  type ThinkingConfigInput,
   type Usage,
 } from './provider';
 
@@ -26,6 +27,7 @@ export interface RecordedCall {
   system?: string;
   parts?: Part[];
   maxOutputTokens?: number;
+  thinkingConfig?: ThinkingConfigInput;
   cacheName?: string;
   at: number;
 }
@@ -165,6 +167,7 @@ export class FakeProvider implements AIProvider {
       system: req.system,
       parts: req.parts,
       maxOutputTokens: req.maxOutputTokens,
+      thinkingConfig: req.thinkingConfig,
       cacheName: req.cacheName,
       at: Date.now(),
     });
@@ -233,6 +236,7 @@ export class FakeProvider implements AIProvider {
       system: req.system,
       parts: req.parts,
       maxOutputTokens: req.maxOutputTokens,
+      thinkingConfig: req.thinkingConfig,
       at: Date.now(),
     });
 

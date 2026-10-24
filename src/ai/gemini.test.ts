@@ -98,6 +98,7 @@ describe('GeminiProvider & error mapping', () => {
       inputTokens: 50,
       outputTokens: 12,
       cachedTokens: 10,
+      thoughtsTokens: 0,
     });
     expect(generateContent).toHaveBeenCalledTimes(2);
     // Second call omits responseJsonSchema
@@ -258,10 +259,132 @@ describe('GeminiProvider & error mapping', () => {
     const mapped = mapToProviderError(rawErr, undefined, secretKey);
     expect(mapped.message).not.toContain(secretKey);
     expect(mapped.message).toContain('[REDACTED_KEY]');
+    expect(JSON.stringify(mapped.diagnostics)).not.toContain(secretKey);
 
     const directErr = new ProviderError('network', `Failed with key=${secretKey}`);
     expect(directErr.message).not.toContain(secretKey);
     expect(redactApiKey(`Bearer ${secretKey}`, secretKey)).toBe('Bearer [REDACTED_KEY]');
+  });
+
+  it('classifies HTTP 400 as invalid_request (not retried, not labeled Gangguan sementara) and stops after single schema->fallback attempt showing both messages', async () => {
+    const secretKey = 'AIzaSySecretKeyIn400DiagnosticTest999';
+    const raw400 = Object.assign(
+      new Error(`400 INVALID_ARGUMENT: Invalid value at 'generation_config' with key=${secretKey}`),
+      { status: 400 },
+    );
+    const mapped400 = mapToProviderError(raw400, undefined, secretKey, {
+      model: 'gemini-3.5-flash-lite',
+      modePath: 'schema',
+      requestChars: 1234,
+    });
+    expect(mapped400.kind).toBe('invalid_request');
+    expect(mapped400.status).toBe(400);
+    expect(mapped400.message).not.toContain('Gangguan sementara');
+    expect(mapped400.message).not.toContain(secretKey);
+    expect(mapped400.diagnostics?.httpStatus).toBe(400);
+    expect(mapped400.diagnostics?.googleStatus).toBe('INVALID_ARGUMENT');
+    expect(mapped400.diagnostics?.apiMessage).not.toContain(secretKey);
+
+    // When both schema and json_fallback return 400, generateContent is called ONCE per path (2 total) and throws invalid_request with both messages
+    const generateContent = vi
+      .fn()
+      .mockRejectedValueOnce(
+        Object.assign(
+          new Error('400 INVALID_ARGUMENT: responseJsonSchema keyword not supported'),
+          { status: 400 },
+        ),
+      )
+      .mockRejectedValueOnce(
+        Object.assign(
+          new Error(`400 INVALID_ARGUMENT: Request payload invalid for key=${secretKey}`),
+          { status: 400 },
+        ),
+      );
+
+    const fakeClient = {
+      models: { generateContent, countTokens: vi.fn(), list: vi.fn() },
+      caches: { create: vi.fn(), delete: vi.fn() },
+    } as unknown as GoogleGenAI;
+
+    const provider = new GeminiProvider(secretKey, fakeClient);
+    let caught: ProviderError | undefined;
+    try {
+      await provider.generateStructured({
+        model: 'gemini-3.5-flash-lite',
+        system: 'Sys',
+        parts: [{ kind: 'text', text: 'Uji 400 ganda' }],
+        schema: SimpleSchema,
+        jsonSchema: simpleJsonSchema,
+        maxOutputTokens: 1500,
+        temperature: 0.1,
+      });
+    } catch (err: unknown) {
+      caught = err as ProviderError;
+    }
+
+    expect(generateContent).toHaveBeenCalledTimes(2);
+    expect(caught).toBeInstanceOf(ProviderError);
+    expect(caught?.kind).toBe('invalid_request');
+    expect(caught?.message).toContain('Jalur skema (HTTP 400)');
+    expect(caught?.message).toContain('Jalur fallback JSON (HTTP 400)');
+    expect(caught?.message).not.toContain(secretKey);
+    expect(caught?.diagnostics?.modePath).toBe('json_fallback');
+    expect(caught?.diagnostics?.apiMessage).toContain('responseJsonSchema');
+    expect(caught?.diagnostics?.fallbackApiMessage).toContain('Request payload invalid');
+    expect(JSON.stringify(caught?.diagnostics)).not.toContain(secretKey);
+  });
+
+  it('forwards thinkingConfig to SDK and records thoughtsTokenCount in usage and MAX_TOKENS diagnostics', async () => {
+    const generateContent = vi
+      .fn()
+      .mockResolvedValueOnce({
+        text: '{"answer": "terpot',
+        usageMetadata: {
+          promptTokenCount: 310,
+          candidatesTokenCount: 80,
+          thoughtsTokenCount: 1420,
+          cachedContentTokenCount: 0,
+        },
+        candidates: [{ finishReason: 'MAX_TOKENS' }],
+      });
+
+    const fakeClient = {
+      models: { generateContent, countTokens: vi.fn(), list: vi.fn() },
+      caches: { create: vi.fn(), delete: vi.fn() },
+    } as unknown as GoogleGenAI;
+
+    const provider = new GeminiProvider('fake-key', fakeClient);
+    let caught: ProviderError | undefined;
+    try {
+      await provider.generateStructured({
+        model: 'gemini-3.5-flash-lite',
+        system: 'Sys',
+        parts: [{ kind: 'text', text: 'Input kecil 300 token' }],
+        schema: SimpleSchema,
+        jsonSchema: simpleJsonSchema,
+        maxOutputTokens: 3548,
+        temperature: 0.1,
+        thinkingConfig: { thinkingBudget: 0 },
+      });
+    } catch (err: unknown) {
+      caught = err as ProviderError;
+    }
+
+    const firstCallConfig = (
+      generateContent.mock.calls[0]![0] as { config: Record<string, unknown> }
+    ).config;
+    expect(firstCallConfig['thinkingConfig']).toEqual({ thinkingBudget: 0 });
+
+    expect(caught?.kind).toBe('truncated');
+    expect(caught?.diagnostics).toMatchObject({
+      httpStatus: 200,
+      finishReason: 'MAX_TOKENS',
+      promptTokenCount: 310,
+      candidatesTokenCount: 80,
+      thoughtsTokenCount: 1420,
+      model: 'gemini-3.5-flash-lite',
+      modePath: 'schema',
+    });
   });
 });
 

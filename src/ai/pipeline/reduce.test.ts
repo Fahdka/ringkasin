@@ -1,5 +1,6 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { OUTPUT_CAPS } from '../../config/limits';
 import { db } from '../../db/db';
 import { sectionsRepo } from '../../db/repos';
 import type { NodeRecord, OutlineSection } from '../../db/types';
@@ -161,8 +162,12 @@ describe('Reduce phase: repair loop, truncation retry, and stable prefix orderin
 
     expect(res.truncationRetried).toBe(true);
     expect(provider.callCount('generateStructured')).toBe(2);
-    expect(provider.calls[0]?.maxOutputTokens).toBe(3_500);
-    expect(provider.calls[1]?.maxOutputTokens).toBe(5_250); // 1.5 * 3500
+    expect(provider.calls[0]?.maxOutputTokens).toBe(OUTPUT_CAPS.effectiveMaxOutputTokens.reduce);
+    expect(provider.calls[1]?.maxOutputTokens).toBe(
+      Math.round(
+        OUTPUT_CAPS.effectiveMaxOutputTokens.reduce * OUTPUT_CAPS.truncationRetryFactor,
+      ),
+    );
     const retryParts = provider.calls[1]?.parts ?? [];
     const lastPart = retryParts[retryParts.length - 1];
     expect(lastPart?.kind === 'text' && lastPart.text).toContain(

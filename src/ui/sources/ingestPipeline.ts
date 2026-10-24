@@ -114,14 +114,20 @@ export async function recomputeSourcePipelines(sourceId: string, projectId: stri
 
   await chunksRepo.replaceForSource(sourceId, chunks);
 
-  // Update source record tokens and report
+  // Update source record tokens and report (and self-heal legacy 0 B sizeBytes if needed)
   const currentSource = await sourcesRepo.get(sourceId);
   if (currentSource) {
     const rawTokens = pages.reduce((sum, p) => sum + (p.enabled ? p.tokens : 0), 0);
     const cleanTokens = cleanResult.cleanTokens;
+    const repairedSizeBytes =
+      currentSource.sizeBytes > 0
+        ? currentSource.sizeBytes
+        : (currentSource.fileBuffer?.byteLength ??
+            pages.reduce((sum, p) => sum + (p.image?.byteLength ?? p.rawText.length), 0));
 
     await sourcesRepo.put({
       ...currentSource,
+      sizeBytes: repairedSizeBytes,
       rawTokens,
       cleanTokens,
       report: {
@@ -146,8 +152,11 @@ export async function ingestFile(
   const fileName = file.name;
   const mimeType = 'type' in file ? file.type : file.mimeType;
   const rawBuffer = 'arrayBuffer' in file ? await file.arrayBuffer() : file.buffer;
+  const rawByteLength = rawBuffer.byteLength;
   const fileSize =
-    'size' in file && typeof file.size === 'number' ? file.size : rawBuffer.byteLength;
+    'size' in file && typeof file.size === 'number' && file.size > 0
+      ? file.size
+      : rawByteLength;
   const preservedPdfBuffer = rawBuffer.slice(0);
 
   const imageGrayscale = await settingsRepo.getOr('imageGrayscale', false);

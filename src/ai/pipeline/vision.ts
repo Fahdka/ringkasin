@@ -1,10 +1,10 @@
-import { OUTPUT_CAPS } from '../../config/limits';
+import { OUTPUT_CAPS, RETRY, THINKING_CONFIG_BY_PHASE } from '../../config/limits';
 import { pagesRepo, sourcesRepo, tasksRepo } from '../../db/repos';
 import type { PageRecord } from '../../db/types';
 import { renderPdfPageToJpeg } from '../../ingest/pdf';
 import { recomputeSourcePipelines } from '../../ui/sources/ingestPipeline';
-import { VISION_SYSTEM } from '../prompts';
-import { ProviderError, type AIProvider, type Usage } from '../provider';
+import { CONCISE_SUFFIX, VISION_SYSTEM } from '../prompts';
+import { ProviderError, type AIProvider, type Part, type Usage } from '../provider';
 
 export const MISSING_PDF_BUFFER_MESSAGE =
   'Berkas PDF asli tidak tersimpan. Hapus lalu unggah ulang berkas ini, atau matikan halaman ini.';
@@ -62,20 +62,44 @@ export async function runVisionForPage(args: VisionPageTaskArgs): Promise<Vision
   const source = await sourcesRepo.get(page.sourceId);
   const mime = source?.kind === 'image' && source.mime ? source.mime : 'image/jpeg';
 
-  const result = await provider.generateText({
-    model,
-    system: VISION_SYSTEM,
-    parts: [
+  let truncationRetries = 0;
+  let maxOutputTokens: number = OUTPUT_CAPS.effectiveMaxOutputTokens.vision;
+  let result: { text: string; usage: Usage };
+
+  while (true) {
+    const parts: Part[] = [
       { kind: 'image', mime, base64 },
       {
         kind: 'text',
         text: `Transkripsikan halaman ${page.index} dari sumber "${source?.name ?? page.sourceId}".`,
       },
-    ],
-    maxOutputTokens: OUTPUT_CAPS.mapTokens,
-    temperature: 0.1,
-    signal,
-  });
+    ];
+    if (truncationRetries > 0) {
+      parts.push({ kind: 'text', text: CONCISE_SUFFIX });
+    }
+
+    try {
+      result = await provider.generateText({
+        model,
+        system: VISION_SYSTEM,
+        parts,
+        maxOutputTokens,
+        temperature: 0.1,
+        thinkingConfig: THINKING_CONFIG_BY_PHASE.vision,
+        signal,
+      });
+      break;
+    } catch (err: unknown) {
+      if (err instanceof ProviderError && err.kind === 'truncated') {
+        if (truncationRetries < RETRY.maxTruncationRetries) {
+          truncationRetries += 1;
+          maxOutputTokens = Math.round(maxOutputTokens * OUTPUT_CAPS.truncationRetryFactor);
+          continue;
+        }
+      }
+      throw err;
+    }
+  }
 
   const visionText = result.text.trim();
   const latestPage = (await pagesRepo.get(page.id)) ?? page;

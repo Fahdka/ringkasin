@@ -7,12 +7,50 @@ export const CHUNK_LIMITS = {
 } as const;
 
 export const OUTPUT_CAPS = {
-  /** Map output cap per chunk (aim for 5:1 compression or better). */
+  /** Base visible output cap per chunk for Map/Vision/Outline (AGENTS.md 6.3: 1,500 tokens). */
   mapTokens: 1_500,
-  /** Reduce output cap per section. */
+  /** Base visible output cap per section for Reduce (AGENTS.md 6.3: 3,500 tokens). */
   reduceTokens: 3_500,
+  /** Explicit per-phase visible output caps before thinking allowance. */
+  outputCap: {
+    vision: 1_500,
+    map: 1_500,
+    outline: 1_500,
+    reduce: 3_500,
+  },
+  /**
+   * Thinking token allowance per phase.
+   * In Gemini 2.5+ and 3.x models, `thoughtsTokenCount` is billed against `maxOutputTokens`.
+   * Even when `thinkingBudget: 0` is requested, models that enforce mandatory minimal thinking
+   * need headroom above `outputCap` so JSON output is not truncated with `MAX_TOKENS`.
+   */
+  thinkingAllowance: {
+    vision: 1_024,
+    map: 2_048,
+    outline: 2_048,
+    reduce: 4_096,
+  },
+  /** Effective `maxOutputTokens` (`outputCap + thinkingAllowance`) sent to the provider per phase. */
+  effectiveMaxOutputTokens: {
+    vision: 1_500 + 1_024,
+    map: 1_500 + 2_048,
+    outline: 1_500 + 2_048,
+    reduce: 3_500 + 4_096,
+  },
   /** Truncation retry multiplies the output cap by this factor. */
   truncationRetryFactor: 1.5,
+} as const;
+
+/**
+ * Per-phase `thinkingConfig` sent to `@google/genai` `GenerateContentConfig.thinkingConfig`.
+ * - Map, Vision, and Outline disable/minimize thinking (`thinkingBudget: 0`) for fast deterministic extraction.
+ * - Reduce uses a low thinking budget (`thinkingBudget: 1_024`) to aid synthesis without exhausting `maxOutputTokens`.
+ */
+export const THINKING_CONFIG_BY_PHASE = {
+  vision: { thinkingBudget: 0 },
+  map: { thinkingBudget: 0 },
+  outline: { thinkingBudget: 0 },
+  reduce: { thinkingBudget: 1_024 },
 } as const;
 
 export const REDUCE_LIMITS = {

@@ -1,4 +1,9 @@
-import { GoogleGenAI, type Part as SdkPart } from '@google/genai';
+import {
+  GoogleGenAI,
+  type Part as SdkPart,
+  type ThinkingConfig as SdkThinkingConfig,
+  type ThinkingLevel as SdkThinkingLevel,
+} from '@google/genai';
 import type { z } from 'zod';
 import {
   ProviderError,
@@ -7,7 +12,10 @@ import {
   type GenerateRequest,
   type GenerateResult,
   type Part,
+  type RequestModePath,
+  type TaskDiagnostics,
   type TextRequest,
+  type ThinkingConfigInput,
   type Usage,
 } from './provider';
 
@@ -34,19 +42,40 @@ function toSdkParts(parts: Part[]): SdkPart[] {
   });
 }
 
+function toSdkThinkingConfig(cfg?: ThinkingConfigInput): SdkThinkingConfig | undefined {
+  if (!cfg) return undefined;
+  return {
+    ...(cfg.thinkingBudget !== undefined ? { thinkingBudget: cfg.thinkingBudget } : {}),
+    ...(cfg.thinkingLevel !== undefined
+      ? { thinkingLevel: cfg.thinkingLevel as SdkThinkingLevel }
+      : {}),
+    ...(cfg.includeThoughts !== undefined ? { includeThoughts: cfg.includeThoughts } : {}),
+  };
+}
+
+export function computeRequestChars(system: string, parts: readonly Part[]): number {
+  let total = system.length;
+  for (const part of parts) {
+    total += part.kind === 'text' ? part.text.length : part.base64.length;
+  }
+  return total;
+}
+
 function extractUsage(usageMetadata: unknown): Usage {
   if (typeof usageMetadata !== 'object' || usageMetadata === null) {
-    return { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+    return { inputTokens: 0, outputTokens: 0, cachedTokens: 0, thoughtsTokens: 0 };
   }
   const meta = usageMetadata as {
     promptTokenCount?: number;
     candidatesTokenCount?: number;
     cachedContentTokenCount?: number;
+    thoughtsTokenCount?: number;
   };
   return {
     inputTokens: meta.promptTokenCount ?? 0,
     outputTokens: meta.candidatesTokenCount ?? 0,
     cachedTokens: meta.cachedContentTokenCount ?? 0,
+    thoughtsTokens: meta.thoughtsTokenCount ?? 0,
   };
 }
 
@@ -101,6 +130,32 @@ function extractStatus(err: unknown): number | undefined {
   return undefined;
 }
 
+function extractGoogleStatus(err: unknown, message: string): string | undefined {
+  if (typeof err === 'object' && err !== null) {
+    const obj = err as Record<string, unknown>;
+    if (typeof obj['statusText'] === 'string' && obj['statusText']) {
+      return obj['statusText'];
+    }
+    if (
+      typeof obj['error'] === 'object' &&
+      obj['error'] !== null &&
+      typeof (obj['error'] as Record<string, unknown>)['status'] === 'string'
+    ) {
+      return (obj['error'] as Record<string, unknown>)['status'] as string;
+    }
+  }
+  const match = message.match(
+    /\b(INVALID_ARGUMENT|FAILED_PRECONDITION|PERMISSION_DENIED|UNAUTHENTICATED|RESOURCE_EXHAUSTED|NOT_FOUND|ALREADY_EXISTS|ABORTED|OUT_OF_RANGE|UNIMPLEMENTED|INTERNAL|UNAVAILABLE|DEADLINE_EXCEEDED)\b/,
+  );
+  return match?.[1];
+}
+
+export interface ErrorMappingContext {
+  model?: string;
+  modePath?: RequestModePath;
+  requestChars?: number;
+}
+
 export const TIER_UNAVAILABLE_MESSAGE =
   'Model ini tidak tersedia di tier gratis. Ganti ke Mode Gratis atau aktifkan billing di AI Studio.';
 
@@ -125,14 +180,25 @@ export function mapToProviderError(
   err: unknown,
   signal?: AbortSignal,
   knownKey?: string,
+  context?: ErrorMappingContext,
 ): ProviderError {
   if (err instanceof ProviderError) {
-    if (knownKey && err.message.includes(knownKey)) {
+    const mergedDiag: TaskDiagnostics | undefined =
+      err.diagnostics || context
+        ? {
+            ...(context?.model ? { model: context.model } : {}),
+            ...(context?.modePath ? { modePath: context.modePath } : {}),
+            ...(context?.requestChars !== undefined ? { requestChars: context.requestChars } : {}),
+            ...err.diagnostics,
+          }
+        : undefined;
+    if ((knownKey && err.message.includes(knownKey)) || mergedDiag !== err.diagnostics) {
       return new ProviderError(
         err.kind,
         redactApiKey(err.message, knownKey),
         err.status,
         err.retryAfterMs,
+        mergedDiag,
       );
     }
     return err;
@@ -151,10 +217,27 @@ export function mapToProviderError(
   }
 
   const status = extractStatus(err);
+  const googleStatus = extractGoogleStatus(err, message);
   const retryAfterMs = parseRetryAfterMs(err);
 
+  const baseDiagnostics: TaskDiagnostics = {
+    ...(status !== undefined ? { httpStatus: status } : {}),
+    ...(googleStatus !== undefined ? { googleStatus } : {}),
+    apiMessage: message,
+    ...(context?.model ? { model: context.model } : {}),
+    ...(context?.modePath ? { modePath: context.modePath } : {}),
+    ...(context?.requestChars !== undefined ? { requestChars: context.requestChars } : {}),
+    at: Date.now(),
+  };
+
   if (isModelUnavailableInTierError(message, status)) {
-    return new ProviderError('quota', TIER_UNAVAILABLE_MESSAGE, status ?? 429);
+    return new ProviderError(
+      'quota',
+      TIER_UNAVAILABLE_MESSAGE,
+      status ?? 429,
+      undefined,
+      baseDiagnostics,
+    );
   }
 
   if (
@@ -168,6 +251,8 @@ export function mapToProviderError(
       'auth',
       'API key tidak valid atau tidak memiliki izin akses. Periksa kembali API key di Pengaturan.',
       status ?? 401,
+      undefined,
+      baseDiagnostics,
     );
   }
 
@@ -180,6 +265,8 @@ export function mapToProviderError(
         'quota',
         'Kuota API habis. Periksa batas penggunaan atau tagihan akun Google AI Studio Anda.',
         429,
+        undefined,
+        baseDiagnostics,
       );
     }
     return new ProviderError(
@@ -187,6 +274,7 @@ export function mapToProviderError(
       'Batas permintaan tercapai.',
       429,
       retryAfterMs,
+      baseDiagnostics,
     );
   }
 
@@ -196,6 +284,7 @@ export function mapToProviderError(
       `Layanan Gemini mengalami gangguan sementara (HTTP ${status}).`,
       status,
       retryAfterMs,
+      baseDiagnostics,
     );
   }
 
@@ -207,16 +296,24 @@ export function mapToProviderError(
   ) {
     return new ProviderError(
       'network',
-      'Koneksi jaringan terputus saat menghubungi Gemini API.',
+      'Koneksi jaringan terputus saat menghubungi Gemini API (Gangguan sementara).',
       status,
+      undefined,
+      baseDiagnostics,
     );
   }
 
-  if (status === 400) {
-    return new ProviderError('invalid_output', message, 400);
+  if (status === 400 || googleStatus === 'INVALID_ARGUMENT' || googleStatus === 'FAILED_PRECONDITION') {
+    return new ProviderError(
+      'invalid_request',
+      message,
+      status ?? 400,
+      undefined,
+      baseDiagnostics,
+    );
   }
 
-  return new ProviderError('server', message, status, retryAfterMs);
+  return new ProviderError('server', message, status, retryAfterMs, baseDiagnostics);
 }
 
 function stripJsonCodeFences(raw: string): string {
@@ -244,7 +341,19 @@ function isSchemaRejectionError(err: unknown): boolean {
   const status = extractStatus(err);
   if (status !== 400) return false;
   const msg = err instanceof Error ? err.message : String(err ?? '');
-  return /schema|response_json_schema|responseJsonSchema|response_schema|responseSchema|invalid argument|unsupported/i.test(
+  if (/API_KEY_INVALID|API key not valid|UNAUTHENTICATED|PERMISSION_DENIED/i.test(msg)) {
+    return false;
+  }
+  return /schema|response_json_schema|responseJsonSchema|response_schema|responseSchema|invalid argument|INVALID_ARGUMENT|unsupported/i.test(
+    msg,
+  );
+}
+
+function isThinkingConfigRejectionError(err: unknown): boolean {
+  const status = extractStatus(err);
+  if (status !== 400) return false;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /thinking|thinking_config|thinkingConfig|thinking_budget|thinkingBudget|thinking_level|thinkingLevel/i.test(
     msg,
   );
 }
@@ -259,7 +368,14 @@ export class GeminiProvider implements AIProvider {
     this.client = client ?? new GoogleGenAI({ apiKey });
   }
 
-  private inspectResponseAndExtractText(response: unknown): { text: string; usage: Usage } {
+  private inspectResponseAndExtractText(
+    response: unknown,
+    context: {
+      model: string;
+      modePath: RequestModePath;
+      requestChars: number;
+    },
+  ): { text: string; usage: Usage; diagnostics: TaskDiagnostics } {
     const res = (response ?? {}) as {
       text?: string;
       usageMetadata?: unknown;
@@ -271,21 +387,46 @@ export class GeminiProvider implements AIProvider {
     };
 
     const usage = extractUsage(res.usageMetadata);
+    const candidate = res.candidates?.[0];
+    const finishReason = candidate?.finishReason;
+
+    const diagnostics: TaskDiagnostics = {
+      httpStatus: 200,
+      ...(finishReason ? { finishReason } : {}),
+      promptTokenCount: usage.inputTokens,
+      candidatesTokenCount: usage.outputTokens,
+      ...(usage.thoughtsTokens !== undefined ? { thoughtsTokenCount: usage.thoughtsTokens } : {}),
+      ...(usage.cachedTokens > 0 ? { cachedContentTokenCount: usage.cachedTokens } : {}),
+      model: context.model,
+      modePath: context.modePath,
+      requestChars: context.requestChars,
+      at: Date.now(),
+    };
 
     if (res.promptFeedback?.blockReason) {
       throw new ProviderError(
         'blocked',
         `Permintaan diblokir oleh kebijakan keamanan (${res.promptFeedback.blockReason}).`,
+        200,
+        undefined,
+        {
+          ...diagnostics,
+          finishReason: res.promptFeedback.blockReason,
+        },
       );
     }
 
-    const candidate = res.candidates?.[0];
-    const finishReason = candidate?.finishReason;
-
     if (finishReason === 'MAX_TOKENS') {
+      const thoughtNote =
+        usage.thoughtsTokens && usage.thoughtsTokens > 0
+          ? ` (thoughtsTokenCount: ${usage.thoughtsTokens}, candidatesTokenCount: ${usage.outputTokens})`
+          : '';
       throw new ProviderError(
         'truncated',
-        'Keluaran model terpotong karena mencapai batas token maksimum (MAX_TOKENS).',
+        `Keluaran model terpotong karena mencapai batas token maksimum (MAX_TOKENS)${thoughtNote}.`,
+        200,
+        undefined,
+        diagnostics,
       );
     }
 
@@ -293,6 +434,9 @@ export class GeminiProvider implements AIProvider {
       throw new ProviderError(
         'blocked',
         `Keluaran diblokir oleh filter keamanan (${finishReason}).`,
+        200,
+        undefined,
+        diagnostics,
       );
     }
 
@@ -302,10 +446,16 @@ export class GeminiProvider implements AIProvider {
         : (candidate?.content?.parts?.map((p) => p.text ?? '').join('') ?? '');
 
     if (!text.trim()) {
-      throw new ProviderError('invalid_output', 'Model mengembalikan respons kosong.');
+      throw new ProviderError(
+        'invalid_output',
+        'Model mengembalikan respons kosong.',
+        200,
+        undefined,
+        diagnostics,
+      );
     }
 
-    return { text, usage };
+    return { text, usage, diagnostics };
   }
 
   async generateStructured<T>(req: GenerateRequest<T>): Promise<GenerateResult<T>> {
@@ -314,7 +464,10 @@ export class GeminiProvider implements AIProvider {
     }
 
     const sdkParts = toSdkParts(req.parts);
+    const requestChars = computeRequestChars(req.system, req.parts);
+    const sdkThinking = toSdkThinkingConfig(req.thinkingConfig);
     let rawResponse: unknown;
+    let modePath: RequestModePath = 'schema';
 
     try {
       rawResponse = await this.client.models.generateContent({
@@ -326,13 +479,21 @@ export class GeminiProvider implements AIProvider {
           responseJsonSchema: req.jsonSchema,
           maxOutputTokens: req.maxOutputTokens,
           temperature: req.temperature,
+          ...(sdkThinking ? { thinkingConfig: sdkThinking } : {}),
           ...(req.signal ? { abortSignal: req.signal } : {}),
         },
       });
     } catch (err: unknown) {
-      // Fallback path (AGENTS.md section 7): if endpoint rejects responseJsonSchema at runtime,
-      // fall back to JSON mode without responseJsonSchema and describe schema in prompt.
-      if (isSchemaRejectionError(err)) {
+      // Fallback path (AGENTS.md section 7): if endpoint rejects responseJsonSchema (or thinkingConfig) at runtime
+      // with HTTP 400, fall back ONCE to JSON mode without responseJsonSchema and describe schema in prompt.
+      if (isSchemaRejectionError(err) || isThinkingConfigRejectionError(err)) {
+        modePath = 'json_fallback';
+        const omitThinkingInFallback = isThinkingConfigRejectionError(err);
+        const schemaMapped = mapToProviderError(err, req.signal, this.apiKey, {
+          model: req.model,
+          modePath: 'schema',
+          requestChars,
+        });
         try {
           const fallbackParts: SdkPart[] = [
             ...sdkParts,
@@ -350,18 +511,46 @@ export class GeminiProvider implements AIProvider {
               responseMimeType: 'application/json',
               maxOutputTokens: req.maxOutputTokens,
               temperature: req.temperature,
+              ...(!omitThinkingInFallback && sdkThinking ? { thinkingConfig: sdkThinking } : {}),
               ...(req.signal ? { abortSignal: req.signal } : {}),
             },
           });
         } catch (fallbackErr: unknown) {
-          throw mapToProviderError(fallbackErr, req.signal, this.apiKey);
+          const fallbackMapped = mapToProviderError(fallbackErr, req.signal, this.apiKey, {
+            model: req.model,
+            modePath: 'json_fallback',
+            requestChars,
+          });
+          const combinedMessage = `Jalur skema (HTTP ${schemaMapped.status ?? 400}): ${schemaMapped.message} | Jalur fallback JSON (HTTP ${fallbackMapped.status ?? 400}): ${fallbackMapped.message}`;
+          throw new ProviderError(
+            fallbackMapped.kind,
+            combinedMessage,
+            fallbackMapped.status ?? schemaMapped.status ?? 400,
+            fallbackMapped.retryAfterMs,
+            {
+              ...fallbackMapped.diagnostics,
+              apiMessage: schemaMapped.message,
+              fallbackApiMessage: fallbackMapped.message,
+              modePath: 'json_fallback',
+              model: req.model,
+              requestChars,
+            },
+          );
         }
       } else {
-        throw mapToProviderError(err, req.signal, this.apiKey);
+        throw mapToProviderError(err, req.signal, this.apiKey, {
+          model: req.model,
+          modePath: 'schema',
+          requestChars,
+        });
       }
     }
 
-    const { text, usage } = this.inspectResponseAndExtractText(rawResponse);
+    const { text, usage, diagnostics } = this.inspectResponseAndExtractText(rawResponse, {
+      model: req.model,
+      modePath,
+      requestChars,
+    });
     const cleanedJson = stripJsonCodeFences(text);
 
     let parsed: unknown;
@@ -369,15 +558,20 @@ export class GeminiProvider implements AIProvider {
       parsed = JSON.parse(cleanedJson);
     } catch (parseErr: unknown) {
       const detail = parseErr instanceof Error ? parseErr.message : 'JSON tidak valid';
-      throw new ProviderError(
-        'invalid_output',
-        `- <root>: Respons bukan JSON yang sah (${detail})`,
-      );
+      const msg = `- <root>: Respons bukan JSON yang sah (${detail})`;
+      throw new ProviderError('invalid_output', msg, 200, undefined, {
+        ...diagnostics,
+        apiMessage: msg,
+      });
     }
 
     const validation = req.schema.safeParse(parsed);
     if (!validation.success) {
-      throw new ProviderError('invalid_output', formatZodIssues(validation.error));
+      const issuesMsg = formatZodIssues(validation.error);
+      throw new ProviderError('invalid_output', issuesMsg, 200, undefined, {
+        ...diagnostics,
+        apiMessage: issuesMsg,
+      });
     }
 
     return {
@@ -391,6 +585,9 @@ export class GeminiProvider implements AIProvider {
       throw new ProviderError('aborted', 'Permintaan dibatalkan.');
     }
 
+    const requestChars = computeRequestChars(req.system, req.parts);
+    const sdkThinking = toSdkThinkingConfig(req.thinkingConfig);
+
     try {
       const rawResponse = await this.client.models.generateContent({
         model: req.model,
@@ -399,12 +596,48 @@ export class GeminiProvider implements AIProvider {
           systemInstruction: req.system,
           maxOutputTokens: req.maxOutputTokens,
           temperature: req.temperature,
+          ...(sdkThinking ? { thinkingConfig: sdkThinking } : {}),
           ...(req.signal ? { abortSignal: req.signal } : {}),
         },
       });
-      return this.inspectResponseAndExtractText(rawResponse);
+      const { text, usage } = this.inspectResponseAndExtractText(rawResponse, {
+        model: req.model,
+        modePath: 'text',
+        requestChars,
+      });
+      return { text, usage };
     } catch (err: unknown) {
-      throw mapToProviderError(err, req.signal, this.apiKey);
+      if (sdkThinking && isThinkingConfigRejectionError(err)) {
+        try {
+          const fallbackResponse = await this.client.models.generateContent({
+            model: req.model,
+            contents: [{ role: 'user', parts: toSdkParts(req.parts) }],
+            config: {
+              systemInstruction: req.system,
+              maxOutputTokens: req.maxOutputTokens,
+              temperature: req.temperature,
+              ...(req.signal ? { abortSignal: req.signal } : {}),
+            },
+          });
+          const { text, usage } = this.inspectResponseAndExtractText(fallbackResponse, {
+            model: req.model,
+            modePath: 'text',
+            requestChars,
+          });
+          return { text, usage };
+        } catch (fallbackErr: unknown) {
+          throw mapToProviderError(fallbackErr, req.signal, this.apiKey, {
+            model: req.model,
+            modePath: 'text',
+            requestChars,
+          });
+        }
+      }
+      throw mapToProviderError(err, req.signal, this.apiKey, {
+        model: req.model,
+        modePath: 'text',
+        requestChars,
+      });
     }
   }
 

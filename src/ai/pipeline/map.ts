@@ -1,9 +1,9 @@
 import { MapOutput, toGeminiJsonSchema } from '../../ast/schema';
-import { OUTPUT_CAPS } from '../../config/limits';
+import { OUTPUT_CAPS, RETRY, THINKING_CONFIG_BY_PHASE } from '../../config/limits';
 import { nodesRepo } from '../../db/repos';
 import type { ChunkRecord, NodeRecord } from '../../db/types';
-import { MAP_SYSTEM, PROMPT_VERSION } from '../prompts';
-import type { AIProvider, Usage } from '../provider';
+import { CONCISE_SUFFIX, MAP_SYSTEM, PROMPT_VERSION } from '../prompts';
+import { ProviderError, type AIProvider, type Part, type Usage } from '../provider';
 
 const MAP_JSON_SCHEMA = toGeminiJsonSchema(MapOutput);
 
@@ -81,37 +81,66 @@ export async function runMapForChunk(args: MapChunkTaskArgs): Promise<MapChunkTa
     };
   }
 
-  const response = await provider.generateStructured({
-    model,
-    system: MAP_SYSTEM,
-    parts: [{ kind: 'text', text: chunk.text }],
-    schema: MapOutput,
-    jsonSchema: MAP_JSON_SCHEMA,
-    maxOutputTokens: OUTPUT_CAPS.mapTokens,
-    temperature: 0.1,
-    signal,
-  });
+  let truncationRetries = 0;
+  let maxOutputTokens: number = OUTPUT_CAPS.effectiveMaxOutputTokens.map;
+  const totalUsage: Usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, thoughtsTokens: 0 };
 
-  const now = Date.now();
-  const records: NodeRecord[] = response.data.nodes.map((node, idx) => ({
-    id: buildNodeId(chunk.projectId, chunk.hash, idx),
-    projectId: chunk.projectId,
-    sourceId: chunk.sourceId,
-    chunkHash: chunk.hash,
-    promptVersion,
-    model,
-    node,
-    createdAt: now,
-  }));
+  while (true) {
+    const parts: Part[] = [{ kind: 'text', text: chunk.text }];
+    if (truncationRetries > 0) {
+      parts.push({ kind: 'text', text: CONCISE_SUFFIX });
+    }
 
-  if (records.length > 0) {
-    await nodesRepo.bulkPut(records);
+    try {
+      const response = await provider.generateStructured({
+        model,
+        system: MAP_SYSTEM,
+        parts,
+        schema: MapOutput,
+        jsonSchema: MAP_JSON_SCHEMA,
+        maxOutputTokens,
+        temperature: 0.1,
+        thinkingConfig: THINKING_CONFIG_BY_PHASE.map,
+        signal,
+      });
+
+      totalUsage.inputTokens += response.usage.inputTokens;
+      totalUsage.outputTokens += response.usage.outputTokens;
+      totalUsage.cachedTokens += response.usage.cachedTokens;
+      totalUsage.thoughtsTokens =
+        (totalUsage.thoughtsTokens ?? 0) + (response.usage.thoughtsTokens ?? 0);
+
+      const now = Date.now();
+      const records: NodeRecord[] = response.data.nodes.map((node, idx) => ({
+        id: buildNodeId(chunk.projectId, chunk.hash, idx),
+        projectId: chunk.projectId,
+        sourceId: chunk.sourceId,
+        chunkHash: chunk.hash,
+        promptVersion,
+        model,
+        node,
+        createdAt: now,
+      }));
+
+      if (records.length > 0) {
+        await nodesRepo.bulkPut(records);
+      }
+
+      return {
+        nodes: records,
+        cacheHit: false,
+        usage: totalUsage,
+      };
+    } catch (err: unknown) {
+      if (err instanceof ProviderError && err.kind === 'truncated') {
+        if (truncationRetries < RETRY.maxTruncationRetries) {
+          truncationRetries += 1;
+          maxOutputTokens = Math.round(maxOutputTokens * OUTPUT_CAPS.truncationRetryFactor);
+          continue;
+        }
+      }
+      throw err;
+    }
   }
-
-  return {
-    nodes: records,
-    cacheHit: false,
-    usage: response.usage,
-  };
 }
 

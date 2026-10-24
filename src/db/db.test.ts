@@ -390,6 +390,7 @@ describe('usageRepo', () => {
       inputTokens: 1500,
       outputTokens: 20,
       cachedTokens: 4,
+      thoughtsTokens: 0,
       ms: 200,
     });
     expect(totals.reduce.inputTokens).toBe(3000);

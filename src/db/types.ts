@@ -1,4 +1,5 @@
 import type { z } from 'zod';
+import type { TaskDiagnostics } from '../ai/provider';
 import type { Density, PresetId } from '../config/presets';
 import type { KnowledgeNode, StoredBlock } from '../ast/schema';
 
@@ -130,6 +131,8 @@ export interface TaskRecord {
   lastErrorStatus?: number;
   lastErrorMessage?: string;
   retryUntil?: number;
+  /** Sanitized technical diagnostics for failed tasks. */
+  diagnostics?: TaskDiagnostics;
   createdAt: number;
   updatedAt: number;
 }
@@ -142,6 +145,7 @@ export interface UsageRecord {
   inputTokens: number;
   outputTokens: number;
   cachedTokens: number;
+  thoughtsTokens?: number;
   ms: number;
   at: number;
 }

@@ -299,6 +299,20 @@ describe('Vision PDF pathway across upload and simulated browser refresh', () =>
       (INGEST_LIMITS as { maxStoredPdfBufferBytes: number }).maxStoredPdfBufferBytes =
         originalLimit;
     }
+
+    // Verify size: 0 on file wrapper still records non-zero sizeBytes from rawBuffer.byteLength
+    const zeroSizeWrapperId = await ingestFile(
+      {
+        name: 'zero-size-prop.pdf',
+        buffer: pdfBuffer,
+        mimeType: 'application/pdf',
+        size: 0,
+      },
+      projectId,
+    );
+    const zeroSizeSource = await sourcesRepo.get(zeroSizeWrapperId);
+    expect(zeroSizeSource?.sizeBytes).toBe(pdfBuffer.byteLength);
+    expect(zeroSizeSource?.sizeBytes).toBeGreaterThan(0);
   });
 });
 
