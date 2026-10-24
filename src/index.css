@@ -1,0 +1,109 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/inter';
+@import '@fontsource-variable/jetbrains-mono';
+
+/* Dark mode: follows the system unless the user forces .light or .dark on <html>. */
+@custom-variant dark {
+  &:where(.dark, .dark *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    &:where(:not(.light, .light *)) {
+      @slot;
+    }
+  }
+}
+
+@theme {
+  --font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, 'Cascadia Mono', monospace;
+
+  --color-app: var(--app);
+  --color-surface: var(--surface);
+  --color-line: var(--line);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-primary: var(--primary);
+  --color-primary-fg: var(--primary-fg);
+  --color-ring: var(--ring);
+  --color-status-pending: var(--status-pending);
+  --color-status-generating: var(--status-generating);
+  --color-status-done: var(--status-done);
+  --color-status-error: var(--status-error);
+  --color-status-warning: var(--status-warning);
+
+  --radius-md: 6px;
+  --radius-lg: 8px;
+}
+
+:root {
+  color-scheme: light dark;
+
+  --app: light-dark(var(--color-zinc-50), var(--color-zinc-950));
+  --surface: light-dark(#ffffff, var(--color-zinc-900));
+  --line: light-dark(var(--color-zinc-200), var(--color-zinc-800));
+  --fg: light-dark(var(--color-zinc-900), var(--color-zinc-100));
+  --muted: light-dark(var(--color-zinc-500), var(--color-zinc-400));
+  --primary: light-dark(var(--color-zinc-900), var(--color-zinc-50));
+  --primary-fg: light-dark(var(--color-zinc-50), var(--color-zinc-900));
+  --ring: light-dark(var(--color-blue-600), var(--color-blue-400));
+
+  --status-pending: light-dark(var(--color-zinc-400), var(--color-zinc-300));
+  --status-generating: light-dark(var(--color-blue-600), var(--color-blue-400));
+  --status-done: light-dark(var(--color-emerald-600), var(--color-emerald-400));
+  --status-error: light-dark(var(--color-red-600), var(--color-red-400));
+  --status-warning: light-dark(var(--color-amber-600), var(--color-amber-400));
+
+  --text-body: 13px;
+  --text-secondary: 12px;
+  --text-panel-title: 15px;
+  --text-empty-state: 20px;
+  --row-height: 32px;
+  --touch-target: 44px;
+  --transition-state: 120ms ease-out;
+}
+
+:root.light {
+  color-scheme: light;
+}
+
+:root.dark {
+  color-scheme: dark;
+}
+
+html {
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: 1.5;
+  background-color: var(--app);
+  color: var(--fg);
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+}
+
+code,
+kbd,
+samp,
+pre,
+.font-mono {
+  font-family: var(--font-mono);
+  font-size: var(--text-secondary);
+}
+
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
