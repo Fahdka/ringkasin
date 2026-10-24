@@ -12,25 +12,32 @@
 - `App.tsx` minimal ("Fondasi siap").
 - Tes Vitest untuk semua modul di atas.
 
+### Tahap 2 — Ingestion Pipeline & UI Sumber
+
+- Modul parser lengkap di `src/ingest/`:
+  - `pdf.ts`: Ekstraksi teks per halaman dengan sort Y/X, pembersihan memori `page.cleanup()`, yield event loop tiap 5 halaman, deteksi `needsVision` (<40 karakter), fungsi render ke JPEG canvas (max width 1600px).
+  - `docx.ts`: Memakai `mammoth.extractRawText`, 1 halaman logis.
+  - `pptx.ts`: Urutan numerik slide (mis. slide1, slide2, slide10), ekstraksi teks paragraf, catatan pembicara di bawah `[Catatan]`.
+  - `text.ts`: Parsing teks/markdown UTF-8 dengan split cerdas per ~3.000 karakter pada batas paragraf.
+  - `image.ts`: Resize canvas max width 1600px, export JPEG 0.82, filter kontras/grayscale.
+  - `router.ts`: Deteksi jenis berkas otomatis, validasi ukuran berkas terhadap batas aman.
+- `clean.ts`: 7 aturan pembersihan teks (normalisasi NFKC & hyphen-newline rejoining, drop nomor halaman & angka romawi lone, header/footer berulang >=40%, TOC & dot leaders, drop daftar pustaka, boilerplate slides, build-up slides).
+- `dedup.ts`: MinHash 64 permutasi deterministik pada 4-gram kata, ambang Jaccard 0.85, pengecualian paragraf < 8 kata.
+- `chunk.ts`: Target 6.000 token (max 8.000, min 800), proteksi pemotongan tabel/kode/langkah bernomor, penanda `[pX]`, hash SHA-256 stabil.
+- Basis Data: `PageRecord.image` diubah menyimpan `ArrayBuffer` (bukan Blob) untuk stabilitas persistensi lintas browser/IndexedDB.
+- UI Sumber: DropZone responsif dengan dukungan kamera (`capture="environment"`), modal tempel teks, daftar berkas dengan toggle berkas/halaman reaktif tanpa re-parse, badge jenis, ukuran, perkiraan token mono, penghematan %, grid halaman, modal rincian laporan pembersihan, dan tombol hitung akurat.
+
 ## Keputusan
 
-- `latexToUnicode` mengembalikan `{ runs, text, warnings }`. `runs` (`MathRun[]` dengan `bold`, `italic`, `sup`, `sub`) dipakai kompiler DOCX Tahap 4. `text` adalah string datar cadangan: sup/sub dirender dengan karakter Unicode bila semua karakternya punya padanan, jika tidak menjadi `^(..)` / `_(..)`.
-- `parseInline` mengembalikan `Run[]`. `parseInlineWithWarnings` juga mengembalikan warning LaTeX untuk daftar peringatan di UI ekspor.
-- Spasi setelah perintah LaTeX dipertahankan (tidak mengikuti aturan LaTeX yang membuangnya) agar `\sin x` dan `a \leq b` tetap terbaca.
-- `toGeminiJsonSchema` memakai allowlist keyword dari doc comment `responseJsonSchema` di `@google/genai` 2.31.0 (diverifikasi 2026-10-24). `const` ditulis ulang menjadi `enum` satu nilai. `minLength`, `maxLength`, `pattern` dibuang; batas panjang tetap ditegakkan oleh Zod dan repair loop.
-- Template Vite memakai oxlint; diganti eslint + typescript-eslint sesuai AGENTS.md bagian 3.
-- `typecheck` memeriksa `tsconfig.app.json` dan `tsconfig.node.json` secara terpisah karena root memakai project references.
-- `.env` dan `.env.*` masuk `.gitignore` (kecuali `.env.example`).
-- Tidak ada peer dependency conflict; `--force` tidak dipakai.
-- Dua install script paket (`@google/genai` preinstall no-op, `protobufjs` postinstall) diblokir npm 12 dan tidak disetujui; build dan tes berjalan normal tanpanya.
+- `PageRecord.image` disimpan sebagai `ArrayBuffer` agar round-trip IndexedDB stabil dan lolos uji tanpa bug serialisasi Blob di lingkungan uji.
+- `pdfjs-dist` v6 di lingkungan Node/test memerlukan polyfill `Uint8Array.prototype.toHex` yang disediakan di `src/test-setup.ts`.
+- Recomputing cleaning/dedup/chunking bersifat reaktif saat toggle halaman atau berkas diubah, tanpa perlu membaca atau mengurai ulang berkas sumber dari awal.
 
 ## Masalah terbuka
 
-- Persistensi `Blob` di tabel `pages` tidak dapat diverifikasi dengan `fake-indexeddb` di bawah happy-dom (Blob tidak ikut tersimpan). Perlu dicek di browser sungguhan pada Tahap 2.
-- Halaman dokumentasi structured output di ai.google.dev dirender di sisi klien dan tidak bisa dibaca programatis. Daftar keyword didasarkan pada type definitions SDK terpasang.
-- `parseInline` memperlakukan `**` yang tidak tertutup sebagai teks literal dan tidak jatuh ke italic; perilaku untuk input ambigu seperti `**a\**` belum didefinisikan secara spesifik.
+- Pengujian Web Worker terisolasi untuk PDF 100+ halaman ditunda hingga tersedia fixture PDF ratusan halaman pada tahap integrasi.
+- Komponen `AccurateTokenButton` telah disiapkan dan akan dihubungkan ke `countTokens` dari AIProvider di Tahap 3.
 
 ## Langkah berikutnya
 
-Tahap 2: ingestion (`src/ingest`: parser PDF, DOCX, PPTX, teks, gambar; `clean.ts`, `dedup.ts`, `chunk.ts`, `router.ts`) dengan tes. Mulai dari `clean.ts` dan `chunk.ts` karena paling bergantung pada `lib/tokens.ts`.
-
+Tahap 3: AI Provider interface (`ai/provider.ts`), implementasi `FakeProvider` untuk unit testing pipeline tanpa jaringan, `GeminiProvider` (@google/genai), pool konkurensi (`pool.ts`), retry & backoff (`retry.ts`), kalibrasi token (`calibrate.ts`), dan cache (`cache.ts`).

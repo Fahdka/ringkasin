@@ -41,6 +41,9 @@ export const CACHE = {
 } as const;
 
 export const INGEST_LIMITS = {
+  /** Max file size in bytes (50MB for documents, 25MB for images). */
+  maxDocSizeBytes: 50 * 1024 * 1024,
+  maxImageSizeBytes: 25 * 1024 * 1024,
   /** Text sources are split into pages of about this many characters. */
   textPageChars: 3_000,
   /** PDF/image pages are marked needsVision below this many cleaned characters. */

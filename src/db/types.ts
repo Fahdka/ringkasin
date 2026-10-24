@@ -63,7 +63,8 @@ export interface PageRecord {
   visionMarked: boolean;
   /** Transcription returned by the vision model. */
   visionText?: string;
-  image?: Blob;
+  /** Rendered vision image or compressed photo as ArrayBuffer (avoids Dexie/fake-indexeddb Blob serialization issues) */
+  image?: ArrayBuffer;
   tokens: number;
 }
 

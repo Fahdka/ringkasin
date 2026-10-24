@@ -240,6 +240,13 @@ describe('pagesRepo', () => {
     await pagesRepo.replaceForSource('s1', [page('new1', 's1', 1)]);
     expect((await db.pages.toArray()).map((p) => p.id).sort()).toEqual(['keep', 'new1']);
   });
+  it('stores and retrieves image array buffers', async () => {
+    const buffer = new Uint8Array([1, 2, 3, 4, 5]).buffer;
+    await pagesRepo.put({ ...page('img', 's1', 1), image: buffer });
+    const stored = await pagesRepo.get('img');
+    expect(stored?.image).toBeDefined();
+    expect(new Uint8Array(stored!.image!)).toEqual(new Uint8Array([1, 2, 3, 4, 5]));
+  });
 });
 
 describe('chunksRepo', () => {

@@ -1,28 +1,29 @@
-# STATE (updated: stage 1, 2026-10-24)
+# STATE (updated: stage 2, 2026-10-24)
 ## Status
-typecheck ok | lint ok | tests: 8/129 pass | build ok | placeholders: none
+typecheck ok | lint ok | tests: 13/161 pass | build ok | placeholders: none
 ## Decisions that affect later stages (max 8 lines)
-- typecheck uses two tsconfigs (app & node) via project references.
-- latexToUnicode returns { runs: MathRun[], text: string, warnings: string[] } for Stage 4 DOCX compiler.
-- parseInline returns Run[] with MathRun styling preserved and unclosed markers left literal.
-- toGeminiJsonSchema strips keywords not supported by Gemini responseJsonSchema (verified 2026-10-24).
-- Blob persistence in Dexie pages table not verified in fake-indexeddb environment (defer to Stage 2 browser checks).
-- ESLint + typescript-eslint used instead of oxlint per AGENTS.md locked stack.
-- Space after LaTeX command preserved so expressions like \sin x and a \leq b stay legible.
+- PageRecord image stored as ArrayBuffer instead of Blob to avoid IndexedDB serialization/cloning failures.
+- pdfjs-dist uses standard worker with uint8Array toHex polyfilled in test environment.
+- cleanSource returns exact CleaningReport (page numbers, headers/footers, TOC, biblio, boilerplate, buildup).
+- dedupParagraphs uses MinHash 64 permutations deterministically; exempts paragraphs < 8 words.
+- chunkSource splits safe blocks without breaking markdown tables, code, or numbered lists.
+- Recomputing cleaning/dedup/chunking is reactive on page/source toggles without re-parsing files.
 ## Modules (one line per file: path — key exports)
-src/ast/schema.ts — Block, SectionOutput, KnowledgeNode, MapOutput, Outline, toGeminiJsonSchema(schema)
-src/ast/ids.ts — newId(), addIds(section: SectionOutput): StoredSection
-src/ast/inline.ts — parseInline(source), parseInlineWithWarnings(source)
-src/ast/latex.ts — latexToUnicode(latex), runsToPlainText(runs)
-src/config/limits.ts — CHUNK_LIMITS, OUTPUT_CAPS, REDUCE_LIMITS, CONCURRENCY, RETRY, CACHE, INGEST_LIMITS, CLEAN_LIMITS, DEDUP_LIMITS
-src/config/presets.ts — PRESETS, getPreset(id: PresetId)
-src/db/db.ts — RingkasinDB, db, recoverCrashedTasks(db?)
-src/db/types.ts — ProjectRecord, SourceRecord, PageRecord, ChunkRecord, NodeRecord, OutlineRecord, SectionRecord, TaskRecord, UsageRecord, CacheRecord, SettingsValues
-src/db/repos/* — one repo per table (projects, sources, pages, chunks, nodes, outlines, sections, tasks, usage, caches, settings); see src/db/repos/index.ts
-src/lib/hash.ts — sha256Hex(text: string): Promise<string>
-src/lib/tokens.ts — estimateTokens(text, calibration?), updateCalibration(prev, actual, est, alpha?), countTokenFeatures(text)
+src/ingest/clean.ts — cleanSource(rawPages, options?), normalizeText(text), isPageNumberLine(line), isBoilerplatePage(text)
+src/ingest/dedup.ts — dedupParagraphs(items), computeMinHashSignature(shingles), estimateJaccard(sigA, sigB)
+src/ingest/chunk.ts — chunkSource(input: ChunkSourceInput): Promise<ChunkRecord[]>
+src/ingest/router.ts — routeAndParseFile(buffer, fileName, mimeType, options?), detectSourceKind(name, mime)
+src/ingest/pdf.ts — parsePdf(buffer, name, onProgress?), renderPdfPageToJpeg(buffer, pageIndex)
+src/ingest/docx.ts — parseDocx(buffer, fileName): Promise<ParsedDocument>
+src/ingest/pptx.ts — parsePptx(buffer, fileName): Promise<ParsedDocument>
+src/ingest/text.ts — parseTextContent(raw, fileName): ParsedDocument
+src/ingest/image.ts — processImage(buffer, fileName, mime, options?): Promise<{ document, jpegBuffer }>
+src/lib/format.ts — formatBytes(bytes), formatPercent(val), formatNumber(n)
+src/lib/platform.ts — isMobile(), canShareFiles()
+src/state/ui.ts — useUIStore
+src/ui/sources/* — DropZone, PasteTextModal, SourceList, PageGrid, CleanReportModal, AccurateTokenButton, ingestPipeline
 ## Open issues (max 6 lines)
-- Blob storage verification in IndexedDB needs real browser test in Stage 2.
-- Web-rendered docs at ai.google.dev unreadable via curl/script; schema based on @google/genai d.ts.
+- Web worker parsing benchmark for 100+ page PDF deferred until actual massive sample provided.
+- AccurateTokenButton awaits AIProvider connection in Stage 3.
 ## Next
-Stage 2: src/ingest/clean.ts & src/ingest/chunk.ts
+Stage 3: AI Provider interface, FakeProvider, GeminiProvider (@google/genai), retry & pool
