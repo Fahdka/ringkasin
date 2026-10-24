@@ -294,6 +294,28 @@ describe('PipelinePanel, PreflightPanel & SettingsModal UI', () => {
         model: 'gemini-3.5-flash-lite',
         modePath: 'json_fallback',
         requestChars: 4200,
+        errorDetails: `fieldViolations: thinking_config: unsupported for key=${secretKey}`,
+        sentParams: {
+          variantId: 'b_schema_no_thinking',
+          variantLabel: '(b) skema tanpa thinkingConfig',
+          hasSchema: true,
+          responseMimeType: 'application/json',
+          thinkingConfig: null,
+          maxOutputTokens: 3548,
+          temperature: 0.1,
+        },
+        attemptedVariants: [
+          {
+            id: 'a_schema_thinking',
+            label: '(a) skema + thinkingConfig',
+            modePath: 'schema',
+            hasSchema: true,
+            thinkingConfig: { thinkingBudget: 0 },
+            httpStatus: 400,
+            apiMessage: `400 INVALID_ARGUMENT key=${secretKey}`,
+            errorDetails: `fieldViolations: thinking_budget: invalid key=${secretKey}`,
+          },
+        ],
       },
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -327,6 +349,9 @@ describe('PipelinePanel, PreflightPanel & SettingsModal UI', () => {
 
     expect(await screen.findByText(/thoughtsTokenCount=1420/i)).toBeInTheDocument();
     expect(screen.getByText(/fallback JSON/i)).toBeInTheDocument();
+    expect(screen.getByText(/\(b\) skema tanpa thinkingConfig/i)).toBeInTheDocument();
+    expect(screen.getByText(/fieldViolations: thinking_config/i)).toBeInTheDocument();
+    expect(screen.getByText(/\(a\) skema \+ thinkingConfig/i)).toBeInTheDocument();
     expect(document.body.textContent).not.toContain(secretKey);
 
     // Click "Salin detail"
@@ -347,6 +372,59 @@ describe('PipelinePanel, PreflightPanel & SettingsModal UI', () => {
       expect(c2?.status).toBe('pending');
       expect(c2?.attempts).toBe(0);
     });
+  });
+
+  it('runs API Diagnosis from SettingsModal after confirmation dialog and displays probe table + "Salin hasil" without API key', async () => {
+    const provider = new FakeProvider();
+    provider.setTextHandler(() => ({
+      text: JSON.stringify({
+        a: 'ok',
+        nodes: [
+          {
+            topic: 'Topik Uji',
+            summary: 'Ringkasan singkat.',
+            keyPoints: ['Poin 1'],
+            definitions: [],
+            formulas: [],
+            examples: [],
+            comparisons: [],
+            emphasis: false,
+            pages: { from: 1, to: 1 },
+          },
+        ],
+      }),
+      usage: { inputTokens: 20, outputTokens: 10, cachedTokens: 0, thoughtsTokens: 0 },
+    }));
+
+    render(
+      <SettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        projectId={projectId}
+        providerOverride={provider}
+        diagnosisDelayMs={0}
+      />,
+    );
+
+    const diagBtn = await screen.findByRole('button', { name: /diagnosa api/i });
+    fireEvent.click(diagBtn);
+
+    // Confirmation dialog appears with required text
+    expect(
+      await screen.findByText(/Mengirim sekitar 12 permintaan kecil ke model terpilih/i),
+    ).toBeInTheDocument();
+
+    const startDiagBtn = screen.getByRole('button', { name: /mulai diagnosa/i });
+    fireEvent.click(startDiagBtn);
+
+    // Wait for probe results P1..P8 to render in the table
+    expect(await screen.findByText('P1')).toBeInTheDocument();
+    expect(await screen.findByText('P8')).toBeInTheDocument();
+    expect(await screen.findByText(/Profil disimpan ke pengaturan/i)).toBeInTheDocument();
+
+    const copyBtn = screen.getByRole('button', { name: /salin hasil/i });
+    fireEvent.click(copyBtn);
+    expect(await screen.findByText(/tersalin/i)).toBeInTheDocument();
   });
 });
 

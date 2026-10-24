@@ -10,11 +10,54 @@ export interface ThinkingConfigInput {
 
 export type RequestModePath = 'schema' | 'json_fallback' | 'text';
 
+export type LadderVariantId =
+  | 'a_schema_thinking'
+  | 'b_schema_no_thinking'
+  | 'c_json_thinking'
+  | 'd_json_no_thinking'
+  | 'text_thinking'
+  | 'text_no_thinking';
+
+export interface AttemptedVariantDiagnostic {
+  id: LadderVariantId;
+  label: string;
+  modePath: RequestModePath;
+  hasSchema: boolean;
+  thinkingConfig?: ThinkingConfigInput | null;
+  httpStatus?: number;
+  googleStatus?: string;
+  apiMessage?: string;
+  errorDetails?: string;
+}
+
+export interface SentParamsSummary {
+  variantId?: LadderVariantId;
+  variantLabel?: string;
+  hasSchema: boolean;
+  responseMimeType?: string;
+  thinkingConfig?: ThinkingConfigInput | null;
+  maxOutputTokens?: number;
+  temperature?: number;
+}
+
+export interface ModelCapabilityProfile {
+  supportsJsonSchema?: boolean;
+  supportsThinkingBudgetZero?: boolean;
+  supportsThinkingBudget?: boolean;
+  supportsThinkingLevel?: boolean;
+  bestConfig?: {
+    structuredMode?: 'schema' | 'json_fallback';
+    thinkingConfig?: ThinkingConfigInput | null;
+  };
+  checkedAt: number;
+}
+
 export interface TaskDiagnostics {
   httpStatus?: number;
   googleStatus?: string;
   apiMessage?: string;
   fallbackApiMessage?: string;
+  errorDetails?: string;
   finishReason?: string;
   promptTokenCount?: number;
   candidatesTokenCount?: number;
@@ -23,6 +66,8 @@ export interface TaskDiagnostics {
   model?: string;
   modePath?: RequestModePath;
   requestChars?: number;
+  sentParams?: SentParamsSummary;
+  attemptedVariants?: AttemptedVariantDiagnostic[];
   at?: number;
 }
 
@@ -93,6 +138,26 @@ export function sanitizeDiagnostics(
       : {}),
     ...(diag.fallbackApiMessage !== undefined
       ? { fallbackApiMessage: redactApiKey(diag.fallbackApiMessage, knownKey) }
+      : {}),
+    ...(diag.errorDetails !== undefined
+      ? { errorDetails: redactApiKey(diag.errorDetails, knownKey) }
+      : {}),
+    ...(diag.attemptedVariants !== undefined
+      ? {
+          attemptedVariants: diag.attemptedVariants.map((v) => ({
+            ...v,
+            label: redactApiKey(v.label, knownKey),
+            ...(v.googleStatus !== undefined
+              ? { googleStatus: redactApiKey(v.googleStatus, knownKey) }
+              : {}),
+            ...(v.apiMessage !== undefined
+              ? { apiMessage: redactApiKey(v.apiMessage, knownKey) }
+              : {}),
+            ...(v.errorDetails !== undefined
+              ? { errorDetails: redactApiKey(v.errorDetails, knownKey) }
+              : {}),
+          })),
+        }
       : {}),
   };
 }

@@ -1,3 +1,4 @@
+import type { ModelCapabilityProfile } from '../../ai/provider';
 import { db } from '../db';
 import type { SettingRecord, SettingsKey, SettingsValues } from '../types';
 
@@ -22,6 +23,28 @@ export const settingsRepo = {
   /** "Hapus key": removes the API key from the device. */
   async clearApiKey(): Promise<void> {
     await db.settings.delete('apiKey');
+  },
+  async getModelCapability(model: string): Promise<ModelCapabilityProfile | undefined> {
+    const map = await settingsRepo.get('modelCapabilities');
+    return map?.[model.trim()];
+  },
+  async setModelCapability(model: string, profile: ModelCapabilityProfile): Promise<void> {
+    const trimmed = model.trim();
+    if (!trimmed) return;
+    const current = (await settingsRepo.get('modelCapabilities')) ?? {};
+    const merged: ModelCapabilityProfile = {
+      ...current[trimmed],
+      ...profile,
+      bestConfig:
+        profile.bestConfig !== undefined
+          ? { ...current[trimmed]?.bestConfig, ...profile.bestConfig }
+          : current[trimmed]?.bestConfig,
+      checkedAt: profile.checkedAt,
+    };
+    await settingsRepo.set('modelCapabilities', {
+      ...current,
+      [trimmed]: merged,
+    });
   },
   /** All settings except the API key, safe to include in a backup. */
   async allExceptApiKey(): Promise<SettingRecord[]> {

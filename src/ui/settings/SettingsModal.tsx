@@ -33,6 +33,7 @@ import type { ThemeMode } from '../../db/types';
 import { formatBytes } from '../../lib/format';
 import { useUIStore } from '../../state/ui';
 import { recomputeSourcePipelines } from '../sources/ingestPipeline';
+import { ApiDiagnosticsPanel } from './ApiDiagnosticsPanel';
 
 export function syncDocumentTheme(theme: ThemeMode): void {
   if (typeof document === 'undefined') return;
@@ -50,6 +51,7 @@ interface SettingsModalProps {
   onClose: () => void;
   projectId: string;
   providerOverride?: AIProvider;
+  diagnosisDelayMs?: number;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -57,6 +59,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   projectId,
   providerOverride,
+  diagnosisDelayMs,
 }) => {
   const loadedModels = useUIStore((s) => s.loadedModels);
   const setLoadedModels = useUIStore((s) => s.setLoadedModels);
@@ -614,6 +617,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               'visionModel',
               visionModel,
             )}
+
+            <ApiDiagnosticsPanel
+              apiKey={apiKey}
+              mapModel={mapModel}
+              reduceModel={reduceModel}
+              visionModel={visionModel}
+              modelChoices={modelChoices}
+              providerOverride={providerOverride}
+              diagnosisDelayMs={diagnosisDelayMs}
+            />
           </section>
 
           {/* Bagian 3: Bahasa, Pembersih & Gambar */}

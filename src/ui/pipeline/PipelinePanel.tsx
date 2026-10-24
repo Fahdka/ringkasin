@@ -27,7 +27,13 @@ import {
   type PreflightEstimate,
 } from '../../ai/pipeline/orchestrator';
 import { disableVisionPageAndSkipTask } from '../../ai/pipeline/vision';
-import { redactApiKey, type AIProvider, type RequestModePath } from '../../ai/provider';
+import {
+  redactApiKey,
+  type AIProvider,
+  type RequestModePath,
+  type SentParamsSummary,
+  type ThinkingConfigInput,
+} from '../../ai/provider';
 import {
   FALLBACK_FREE_MAP_MODEL,
   FALLBACK_MAP_MODEL,
@@ -175,6 +181,24 @@ function formatModePathLabel(modePath?: RequestModePath): string {
   return '-';
 }
 
+function formatThinkingSummary(cfg?: ThinkingConfigInput | null): string {
+  if (!cfg) return 'tanpa thinkingConfig';
+  if (cfg.thinkingBudget !== undefined) return `thinkingBudget=${cfg.thinkingBudget}`;
+  if (cfg.thinkingLevel !== undefined) return `thinkingLevel=${cfg.thinkingLevel}`;
+  return JSON.stringify(cfg);
+}
+
+function formatSentParamsSummary(sent?: SentParamsSummary, modePath?: RequestModePath): string {
+  if (!sent) return formatModePathLabel(modePath);
+  const parts: string[] = [];
+  if (sent.variantLabel) parts.push(sent.variantLabel);
+  parts.push(sent.hasSchema ? 'responseJsonSchema=true' : 'responseJsonSchema=false');
+  parts.push(formatThinkingSummary(sent.thinkingConfig));
+  if (sent.maxOutputTokens !== undefined) parts.push(`maxOutputTokens=${sent.maxOutputTokens}`);
+  if (sent.temperature !== undefined) parts.push(`temperature=${sent.temperature}`);
+  return parts.join(', ');
+}
+
 export function formatTaskDiagnosticsText(task: TaskRecord): string {
   const d = task.diagnostics;
   const lines: string[] = [
@@ -183,6 +207,7 @@ export function formatTaskDiagnosticsText(task: TaskRecord): string {
     `Percobaan: ${task.attempts}`,
     `Model: ${d?.model ?? '-'}`,
     `Jalur: ${formatModePathLabel(d?.modePath)}`,
+    `Varian parameter: ${formatSentParamsSummary(d?.sentParams, d?.modePath)}`,
     `Status HTTP: ${d?.httpStatus ?? task.lastErrorStatus ?? '-'}`,
     `Status/Kode Google: ${d?.googleStatus ?? task.lastErrorKind ?? '-'}`,
     `finishReason: ${d?.finishReason ?? '-'}`,
@@ -192,6 +217,18 @@ export function formatTaskDiagnosticsText(task: TaskRecord): string {
   ];
   if (d?.fallbackApiMessage) {
     lines.push(`Pesan Fallback JSON: ${redactApiKey(d.fallbackApiMessage)}`);
+  }
+  if (d?.errorDetails) {
+    lines.push(`error.details: ${redactApiKey(d.errorDetails)}`);
+  }
+  if (d?.attemptedVariants && d.attemptedVariants.length > 0) {
+    lines.push('Riwayat varian yang dicoba:');
+    for (const v of d.attemptedVariants) {
+      const det = v.errorDetails ? ` [details: ${redactApiKey(v.errorDetails)}]` : '';
+      lines.push(
+        `  - ${v.label} (HTTP ${v.httpStatus ?? '-'}): ${redactApiKey(v.apiMessage ?? '-')}${det}`,
+      );
+    }
   }
   return redactApiKey(lines.join('\n'));
 }
@@ -672,6 +709,12 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                                 </span>
                               </div>
                               <div className="sm:col-span-2">
+                                <span className="text-muted">Varian parameter: </span>
+                                <span>
+                                  {formatSentParamsSummary(diag?.sentParams, diag?.modePath)}
+                                </span>
+                              </div>
+                              <div className="sm:col-span-2">
                                 <span className="text-muted">usageMetadata: </span>
                                 <span>
                                   promptTokenCount={diag?.promptTokenCount ?? 0},{' '}
@@ -687,6 +730,34 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                                 <div className="sm:col-span-2 break-words">
                                   <span className="text-muted">Pesan Fallback JSON: </span>
                                   <span>{redactApiKey(diag.fallbackApiMessage)}</span>
+                                </div>
+                              )}
+                              {diag?.errorDetails && (
+                                <div className="sm:col-span-2 break-words">
+                                  <span className="text-muted">error.details: </span>
+                                  <span>{redactApiKey(diag.errorDetails)}</span>
+                                </div>
+                              )}
+                              {diag?.attemptedVariants && diag.attemptedVariants.length > 0 && (
+                                <div className="sm:col-span-2 pt-1 border-t border-line/50 space-y-0.5">
+                                  <div className="text-muted font-semibold">
+                                    Varian yang dicoba ({diag.attemptedVariants.length}):
+                                  </div>
+                                  {diag.attemptedVariants.map((v, vIdx) => (
+                                    <div key={`${v.id}-${vIdx}`} className="break-words pl-2">
+                                      <span className="text-fg">{v.label}</span>{' '}
+                                      <span className="text-muted">
+                                        (HTTP {v.httpStatus ?? '-'}):
+                                      </span>{' '}
+                                      <span>{redactApiKey(v.apiMessage ?? '-')}</span>
+                                      {v.errorDetails && (
+                                        <span className="text-muted">
+                                          {' '}
+                                          [details: {redactApiKey(v.errorDetails)}]
+                                        </span>
+                                      )}
+                                    </div>
+                                  ))}
                                 </div>
                               )}
                             </div>

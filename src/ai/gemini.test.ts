@@ -1,5 +1,6 @@
+import 'fake-indexeddb/auto';
 import type { GoogleGenAI } from '@google/genai';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { toGeminiJsonSchema } from '../ast/schema';
 import {
@@ -7,9 +8,15 @@ import {
   pickDefaultModels,
   pickModelsForMode,
 } from '../config/models';
+import { db } from '../db/db';
+import { settingsRepo } from '../db/repos/settings';
 import {
+  clearRuntimeCapabilitiesCache,
+  extractErrorDetails,
   GeminiProvider,
+  getModelCapabilityProfile,
   mapToProviderError,
+  saveModelCapabilityProfile,
   TIER_UNAVAILABLE_MESSAGE,
 } from './gemini';
 import { ProviderError, redactApiKey } from './provider';
@@ -19,6 +26,11 @@ describe('GeminiProvider & error mapping', () => {
     answer: z.string().min(1),
   });
   const simpleJsonSchema = toGeminiJsonSchema(SimpleSchema);
+
+  beforeEach(async () => {
+    clearRuntimeCapabilitiesCache();
+    await db.settings.clear();
+  });
 
   it('maps 429 rate-limit error with google.rpc.RetryInfo retryDelay to retryAfterMs', () => {
     const rawErr = Object.assign(
@@ -59,20 +71,33 @@ describe('GeminiProvider & error mapping', () => {
     expect(mapToProviderError(new TypeError('Failed to fetch')).kind).toBe('network');
   });
 
-  it('falls back to JSON mode without responseJsonSchema when endpoint rejects schema with 400', async () => {
+  it('climbs the fallback ladder: 400 at (a) schema+thinking then succeeds at (b) schema without thinking, remembers profile, and calls (b) directly next time', async () => {
     const generateContent = vi
       .fn()
+      // Call 1, Step (a): schema + thinkingConfig -> HTTP 400
       .mockRejectedValueOnce(
-        Object.assign(new Error('400 Invalid argument: responseJsonSchema is not supported'), {
-          status: 400,
-        }),
+        Object.assign(
+          new Error('400 INVALID_ARGUMENT: Request contains an invalid argument.'),
+          { status: 400 },
+        ),
       )
+      // Call 1, Step (b): schema without thinkingConfig -> HTTP 200 OK
       .mockResolvedValueOnce({
-        text: JSON.stringify({ answer: 'Berhasil lewat fallback JSON mode' }),
+        text: JSON.stringify({ answer: 'Berhasil di langkah (b) tanpa thinking' }),
         usageMetadata: {
           promptTokenCount: 50,
           candidatesTokenCount: 12,
           cachedContentTokenCount: 10,
+        },
+        candidates: [{ finishReason: 'STOP' }],
+      })
+      // Call 2: should start directly at (b) without trying (a)
+      .mockResolvedValueOnce({
+        text: JSON.stringify({ answer: 'Panggilan kedua langsung (b)' }),
+        usageMetadata: {
+          promptTokenCount: 40,
+          candidatesTokenCount: 10,
+          cachedContentTokenCount: 0,
         },
         candidates: [{ finishReason: 'STOP' }],
       });
@@ -83,30 +108,58 @@ describe('GeminiProvider & error mapping', () => {
     } as unknown as GoogleGenAI;
 
     const provider = new GeminiProvider('fake-key', fakeClient);
-    const result = await provider.generateStructured({
-      model: 'gemini-2.5-flash',
+    const result1 = await provider.generateStructured({
+      model: 'gemini-3.5-flash-lite',
       system: 'Jawab singkat',
       parts: [{ kind: 'text', text: 'Halo' }],
       schema: SimpleSchema,
       jsonSchema: simpleJsonSchema,
       maxOutputTokens: 200,
       temperature: 0.1,
+      thinkingConfig: { thinkingBudget: 0 },
     });
 
-    expect(result.data).toEqual({ answer: 'Berhasil lewat fallback JSON mode' });
-    expect(result.usage).toEqual({
-      inputTokens: 50,
-      outputTokens: 12,
-      cachedTokens: 10,
-      thoughtsTokens: 0,
-    });
+    expect(result1.data).toEqual({ answer: 'Berhasil di langkah (b) tanpa thinking' });
     expect(generateContent).toHaveBeenCalledTimes(2);
-    // Second call omits responseJsonSchema
-    const secondCallArg = generateContent.mock.calls[1]![0] as {
+
+    // Step (a) had responseJsonSchema AND thinkingConfig
+    const callA = generateContent.mock.calls[0]![0] as { config: Record<string, unknown> };
+    expect(callA.config['responseJsonSchema']).toBeDefined();
+    expect(callA.config['thinkingConfig']).toEqual({ thinkingBudget: 0 });
+
+    // Step (b) kept responseJsonSchema and omitted thinkingConfig
+    const callB = generateContent.mock.calls[1]![0] as { config: Record<string, unknown> };
+    expect(callB.config['responseJsonSchema']).toBeDefined();
+    expect(callB.config['thinkingConfig']).toBeUndefined();
+
+    // Capability profile persisted in Dexie settings
+    const savedProfile = await settingsRepo.getModelCapability('gemini-3.5-flash-lite');
+    expect(savedProfile?.supportsJsonSchema).toBe(true);
+    expect(savedProfile?.supportsThinkingBudgetZero).toBe(false);
+    expect(savedProfile?.bestConfig).toEqual({
+      structuredMode: 'schema',
+      thinkingConfig: null,
+    });
+
+    // Second call uses the remembered profile and goes straight to (b) in 1 request
+    const result2 = await provider.generateStructured({
+      model: 'gemini-3.5-flash-lite',
+      system: 'Jawab singkat',
+      parts: [{ kind: 'text', text: 'Halo lagi' }],
+      schema: SimpleSchema,
+      jsonSchema: simpleJsonSchema,
+      maxOutputTokens: 200,
+      temperature: 0.1,
+      thinkingConfig: { thinkingBudget: 0 },
+    });
+
+    expect(result2.data).toEqual({ answer: 'Panggilan kedua langsung (b)' });
+    expect(generateContent).toHaveBeenCalledTimes(3);
+    const secondRunCall = generateContent.mock.calls[2]![0] as {
       config: Record<string, unknown>;
     };
-    expect(secondCallArg.config['responseMimeType']).toBe('application/json');
-    expect(secondCallArg.config['responseJsonSchema']).toBeUndefined();
+    expect(secondRunCall.config['responseJsonSchema']).toBeDefined();
+    expect(secondRunCall.config['thinkingConfig']).toBeUndefined();
   });
 
   it('maps finishReason MAX_TOKENS to truncated and SAFETY to blocked', async () => {
@@ -266,13 +319,21 @@ describe('GeminiProvider & error mapping', () => {
     expect(redactApiKey(`Bearer ${secretKey}`, secretKey)).toBe('Bearer [REDACTED_KEY]');
   });
 
-  it('classifies HTTP 400 as invalid_request (not retried, not labeled Gangguan sementara) and stops after single schema->fallback attempt showing both messages', async () => {
+  it('stops as invalid_request with all 4 messages when all 4 fallback ladder variants return HTTP 400, and extracts sanitized error.details', async () => {
     const secretKey = 'AIzaSySecretKeyIn400DiagnosticTest999';
-    const raw400 = Object.assign(
-      new Error(`400 INVALID_ARGUMENT: Invalid value at 'generation_config' with key=${secretKey}`),
+    const raw400WithDetails = Object.assign(
+      new Error(
+        `400 INVALID_ARGUMENT: {"error":{"code":400,"message":"Invalid value at 'generation_config' with key=${secretKey}","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"generation_config.thinking_config.thinking_budget","description":"thinking_budget 0 is not supported for key=${secretKey}"}]}]}}`,
+      ),
       { status: 400 },
     );
-    const mapped400 = mapToProviderError(raw400, undefined, secretKey, {
+
+    const extracted = extractErrorDetails(raw400WithDetails, secretKey);
+    expect(extracted).toContain('fieldViolations');
+    expect(extracted).toContain('generation_config.thinking_config.thinking_budget');
+    expect(extracted).not.toContain(secretKey);
+
+    const mapped400 = mapToProviderError(raw400WithDetails, undefined, secretKey, {
       model: 'gemini-3.5-flash-lite',
       modePath: 'schema',
       requestChars: 1234,
@@ -283,22 +344,34 @@ describe('GeminiProvider & error mapping', () => {
     expect(mapped400.message).not.toContain(secretKey);
     expect(mapped400.diagnostics?.httpStatus).toBe(400);
     expect(mapped400.diagnostics?.googleStatus).toBe('INVALID_ARGUMENT');
-    expect(mapped400.diagnostics?.apiMessage).not.toContain(secretKey);
+    expect(mapped400.diagnostics?.errorDetails).toContain('fieldViolations');
+    expect(mapped400.diagnostics?.errorDetails).not.toContain(secretKey);
 
-    // When both schema and json_fallback return 400, generateContent is called ONCE per path (2 total) and throws invalid_request with both messages
+    // 4-step ladder when all 4 variants fail with HTTP 400: (a), (b), (c), (d)
     const generateContent = vi
       .fn()
       .mockRejectedValueOnce(
-        Object.assign(
-          new Error('400 INVALID_ARGUMENT: responseJsonSchema keyword not supported'),
-          { status: 400 },
-        ),
+        Object.assign(new Error('400 msg-A: schema+thinking rejected'), {
+          status: 400,
+          details: [
+            {
+              fieldViolations: [
+                { field: 'thinking_config', description: `bad thinking for ${secretKey}` },
+              ],
+            },
+          ],
+        }),
       )
       .mockRejectedValueOnce(
-        Object.assign(
-          new Error(`400 INVALID_ARGUMENT: Request payload invalid for key=${secretKey}`),
-          { status: 400 },
-        ),
+        Object.assign(new Error('400 msg-B: schema without thinking rejected'), { status: 400 }),
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error('400 msg-C: json+thinking rejected'), { status: 400 }),
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error(`400 msg-D: json without thinking rejected key=${secretKey}`), {
+          status: 400,
+        }),
       );
 
     const fakeClient = {
@@ -312,26 +385,132 @@ describe('GeminiProvider & error mapping', () => {
       await provider.generateStructured({
         model: 'gemini-3.5-flash-lite',
         system: 'Sys',
-        parts: [{ kind: 'text', text: 'Uji 400 ganda' }],
+        parts: [{ kind: 'text', text: 'Uji 400 empat langkah' }],
         schema: SimpleSchema,
         jsonSchema: simpleJsonSchema,
         maxOutputTokens: 1500,
         temperature: 0.1,
+        thinkingConfig: { thinkingBudget: 0 },
       });
     } catch (err: unknown) {
       caught = err as ProviderError;
     }
 
-    expect(generateContent).toHaveBeenCalledTimes(2);
+    expect(generateContent).toHaveBeenCalledTimes(4);
     expect(caught).toBeInstanceOf(ProviderError);
     expect(caught?.kind).toBe('invalid_request');
-    expect(caught?.message).toContain('Jalur skema (HTTP 400)');
-    expect(caught?.message).toContain('Jalur fallback JSON (HTTP 400)');
+    expect(caught?.message).toContain('(a) skema + thinkingConfig (HTTP 400)');
+    expect(caught?.message).toContain('msg-A');
+    expect(caught?.message).toContain('(b) skema tanpa thinkingConfig (HTTP 400)');
+    expect(caught?.message).toContain('msg-B');
+    expect(caught?.message).toContain('(c) JSON mode + thinkingConfig (HTTP 400)');
+    expect(caught?.message).toContain('msg-C');
+    expect(caught?.message).toContain('(d) JSON mode tanpa thinkingConfig (HTTP 400)');
+    expect(caught?.message).toContain('msg-D');
     expect(caught?.message).not.toContain(secretKey);
-    expect(caught?.diagnostics?.modePath).toBe('json_fallback');
-    expect(caught?.diagnostics?.apiMessage).toContain('responseJsonSchema');
-    expect(caught?.diagnostics?.fallbackApiMessage).toContain('Request payload invalid');
+
+    expect(caught?.diagnostics?.attemptedVariants).toHaveLength(4);
+    expect(caught?.diagnostics?.attemptedVariants?.map((v) => v.id)).toEqual([
+      'a_schema_thinking',
+      'b_schema_no_thinking',
+      'c_json_thinking',
+      'd_json_no_thinking',
+    ]);
+    expect(caught?.diagnostics?.errorDetails).toContain('fieldViolations');
     expect(JSON.stringify(caught?.diagnostics)).not.toContain(secretKey);
+  });
+
+  it('uses saved capability profile to skip proven-rejected parameters in generateStructured and generateText (Vision)', async () => {
+    const modelId = 'gemini-3.5-flash-lite';
+    await saveModelCapabilityProfile(modelId, {
+      supportsJsonSchema: false,
+      supportsThinkingBudgetZero: false,
+      supportsThinkingBudget: true,
+      supportsThinkingLevel: false,
+      bestConfig: {
+        structuredMode: 'json_fallback',
+        thinkingConfig: null,
+      },
+      checkedAt: Date.now(),
+    });
+
+    const profile = await getModelCapabilityProfile(modelId);
+    expect(profile?.supportsJsonSchema).toBe(false);
+    expect(profile?.supportsThinkingBudgetZero).toBe(false);
+
+    const generateContent = vi
+      .fn()
+      // 1st call: generateStructured with {thinkingBudget: 0} -> must go straight to (d) JSON mode without thinkingConfig
+      .mockResolvedValueOnce({
+        text: JSON.stringify({ answer: 'Langsung varian (d)' }),
+        candidates: [{ finishReason: 'STOP' }],
+      })
+      // 2nd call: generateText (Vision) with {thinkingBudget: 0} -> must omit thinkingConfig
+      .mockResolvedValueOnce({
+        text: 'Hasil transkripsi vision tanpa thinkingConfig',
+        candidates: [{ finishReason: 'STOP' }],
+      })
+      // 3rd call: generateStructured (Reduce) with {thinkingBudget: 1024} -> supportsThinkingBudget is true, so keeps {thinkingBudget: 1024} but omits responseJsonSchema
+      .mockResolvedValueOnce({
+        text: JSON.stringify({ answer: 'Reduce memakai thinkingBudget 1024 di JSON mode' }),
+        candidates: [{ finishReason: 'STOP' }],
+      });
+
+    const fakeClient = {
+      models: { generateContent, countTokens: vi.fn(), list: vi.fn() },
+      caches: { create: vi.fn(), delete: vi.fn() },
+    } as unknown as GoogleGenAI;
+
+    const provider = new GeminiProvider('fake-key', fakeClient);
+
+    // 1. Map / Outline call ({thinkingBudget: 0})
+    const mapRes = await provider.generateStructured({
+      model: modelId,
+      system: 'Map sys',
+      parts: [{ kind: 'text', text: 'Chunk' }],
+      schema: SimpleSchema,
+      jsonSchema: simpleJsonSchema,
+      maxOutputTokens: 1500,
+      temperature: 0.1,
+      thinkingConfig: { thinkingBudget: 0 },
+    });
+    expect(mapRes.data.answer).toBe('Langsung varian (d)');
+    const call1Cfg = (generateContent.mock.calls[0]![0] as { config: Record<string, unknown> })
+      .config;
+    expect(call1Cfg['responseJsonSchema']).toBeUndefined();
+    expect(call1Cfg['thinkingConfig']).toBeUndefined();
+    expect(call1Cfg['responseMimeType']).toBe('application/json');
+
+    // 2. Vision call ({thinkingBudget: 0})
+    const visionRes = await provider.generateText({
+      model: modelId,
+      system: 'Vision sys',
+      parts: [{ kind: 'text', text: 'Page' }],
+      maxOutputTokens: 1500,
+      temperature: 0.1,
+      thinkingConfig: { thinkingBudget: 0 },
+    });
+    expect(visionRes.text).toContain('Hasil transkripsi vision');
+    const call2Cfg = (generateContent.mock.calls[1]![0] as { config: Record<string, unknown> })
+      .config;
+    expect(call2Cfg['thinkingConfig']).toBeUndefined();
+
+    // 3. Reduce call ({thinkingBudget: 1024}) where supportsThinkingBudget=true
+    const reduceRes = await provider.generateStructured({
+      model: modelId,
+      system: 'Reduce sys',
+      parts: [{ kind: 'text', text: 'Section' }],
+      schema: SimpleSchema,
+      jsonSchema: simpleJsonSchema,
+      maxOutputTokens: 3500,
+      temperature: 0.2,
+      thinkingConfig: { thinkingBudget: 1024 },
+    });
+    expect(reduceRes.data.answer).toContain('Reduce memakai thinkingBudget 1024');
+    const call3Cfg = (generateContent.mock.calls[2]![0] as { config: Record<string, unknown> })
+      .config;
+    expect(call3Cfg['responseJsonSchema']).toBeUndefined();
+    expect(call3Cfg['thinkingConfig']).toEqual({ thinkingBudget: 1024 });
   });
 
   it('forwards thinkingConfig to SDK and records thoughtsTokenCount in usage and MAX_TOKENS diagnostics', async () => {

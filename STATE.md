@@ -1,15 +1,15 @@
-# STATE (updated: stage 3C, 2026-10-24)
+# STATE (updated: stage 3D, 2026-10-24)
 ## Status
-typecheck ok | lint ok | tests: 24/220 pass | build ok | placeholders: none
+typecheck ok | lint ok | tests: 25/223 pass | build ok | placeholders: none
 ## Decisions that affect later stages (max 8 lines)
 - `SourceRecord.fileBuffer` stored as `ArrayBuffer` for all PDFs `<= 25 MB`; `ingestPipeline` uses `file.size > 0 ? file.size : rawBuffer.byteLength` and self-heals legacy `0 B` records.
-- `OUTPUT_CAPS` in `config/limits.ts` separates `outputCap` (1500/3500) and `thinkingAllowance` (1024/2048/4096) into `effectiveMaxOutputTokens`; `THINKING_CONFIG_BY_PHASE` sets `thinkingBudget: 0` for Vision/Map/Outline and `1024` for Reduce.
-- HTTP 400 maps to non-retryable `ProviderError('invalid_request')` with raw sanitized API message; `generateStructured` falls back from `schema` to `json_fallback` at most once and surfaces both messages if fallback also fails.
-- All phases (`vision`, `map`, `outline`, `reduce`) retry `truncated` (`MAX_TOKENS`) once at `1.5x` output cap + `CONCISE_SUFFIX`, and record `thoughtsTokens` in the `usage` ledger.
-- `TaskRecord.diagnostics` stores sanitized `TaskDiagnostics` (`httpStatus`, `googleStatus`, `apiMessage`, `fallbackApiMessage`, `finishReason`, `promptTokenCount`, `candidatesTokenCount`, `thoughtsTokenCount`, `model`, `modePath`, `requestChars`).
-- Transitioning any task to `pending` (`resetTaskToPending`, `resetPhaseToPending`, `recoverCrashedTasks`) resets `attempts = 0` and clears stale error/retry/diagnostic fields.
-- Two model modes (`free` default, `quality`, plus `custom`) persisted in `settingsRepo`; tier-unavailable errors pause the pool immediately without retry.
-- `redactApiKey` and `sanitizeDiagnostics` scrub `AIza...`, `key=...`, and known API keys from all errors, diagnostics, and clipboard exports.
+- `OUTPUT_CAPS` separates `outputCap` (1500/3500) and `thinkingAllowance` (1024/2048/4096) into `effectiveMaxOutputTokens`; `THINKING_CONFIG_BY_PHASE` sets `thinkingBudget: 0` for Vision/Map/Outline and `1024` for Reduce.
+- `ModelCapabilityProfile` in `settingsRepo` (`modelCapabilities[model]`) caches empirical `supportsJsonSchema`, `supportsThinkingBudgetZero`, `supportsThinkingBudget`, `supportsThinkingLevel`, and `bestConfig`.
+- `generateStructured` runs a 4-step HTTP 400 fallback ladder (`a_schema_thinking` -> `b_schema_no_thinking` -> `c_json_thinking` -> `d_json_no_thinking`), skips parameters proven rejected, remembers the winning variant in `modelCapabilities`, and reports all 4 messages + `attemptedVariants` on total 400 failure.
+- `generateText` (Vision) applies `modelCapabilities` and falls back to no-`thinkingConfig` on HTTP 400 (`b_text_no_thinking`), caching `supportsThinkingBudgetZero = false`.
+- `TaskRecord.diagnostics` stores sanitized `TaskDiagnostics` including `errorDetails` (`error.details` / `fieldViolations`), `sentParams`, and `attemptedVariants`.
+- Transitioning any task to `pending` resets `attempts = 0` and clears stale error/retry/diagnostic fields; all phases retry `truncated` (`MAX_TOKENS`) once at `1.5x` output cap + `CONCISE_SUFFIX`.
+- `redactApiKey` and `sanitizeDiagnostics` scrub `AIza...`, `key=...`, and known API keys from all errors, `errorDetails`, diagnostics, and clipboard exports.
 ## Modules (one line per file: path — key exports)
 src/ast/schema.ts — Block, SectionOutput, KnowledgeNode, MapOutput, Outline, toGeminiJsonSchema(schema)
 src/ast/ids.ts — newId(), addIds(section)
@@ -19,10 +19,11 @@ src/config/limits.ts — CHUNK_LIMITS, OUTPUT_CAPS, THINKING_CONFIG_BY_PHASE, RE
 src/config/presets.ts — PRESETS, getPreset(id), PresetId, Density
 src/config/models.ts — ModelMode, DEFAULT_MODEL_MODE, MODE_META, pickModelsForMode(models, mode), detectModelMode(cur, models), getConcurrencyForMode(mode)
 src/db/db.ts — db, RingkasinDB, recoverCrashedTasks()
-src/db/repos/* — projectsRepo, sourcesRepo, pagesRepo, chunksRepo, nodesRepo, outlinesRepo, sectionsRepo, tasksRepo (setStatus, resetPhaseTasks, recordRetry), usageRepo, cachesRepo, settingsRepo
+src/db/repos/* — projectsRepo, sourcesRepo, pagesRepo, chunksRepo, nodesRepo, outlinesRepo, sectionsRepo, tasksRepo, usageRepo, cachesRepo, settingsRepo (getModelCapability, setModelCapability)
 src/ingest/* — parsePdf, renderPdfPageToJpeg, parseDocx, parsePptx, parseTextContent, processImage, cleanSource, dedupParagraphs, chunkSource, routeAndParseFile
-src/ai/provider.ts — AIProvider, ProviderError, ProviderErrorKind, TaskDiagnostics, ThinkingConfigInput, redactApiKey, sanitizeDiagnostics
-src/ai/gemini.ts — GeminiProvider, TIER_UNAVAILABLE_MESSAGE, mapToProviderError(err, signal?, knownKey?, ctx?), parseRetryAfterMs(raw)
+src/ai/provider.ts — AIProvider, ProviderError, TaskDiagnostics, ThinkingConfigInput, ModelCapabilityProfile, LadderVariantId, redactApiKey, sanitizeDiagnostics
+src/ai/gemini.ts — GeminiProvider, TIER_UNAVAILABLE_MESSAGE, mapToProviderError, extractErrorDetails, buildStructuredLadderVariants, clearRuntimeCapabilitiesCache
+src/ai/diagnose.ts — runModelDiagnosis, deriveCapabilityProfileFromProbes, formatDiagnosisReportText, ProbeResult, DiagnosisReport
 src/ai/fake.ts — FakeProvider
 src/ai/retry.ts — withRetry(fn, options?), computeBackoffMs(attempt, options?), isRetryableKind(kind)
 src/ai/pool.ts — TaskPool
@@ -35,7 +36,7 @@ src/ai/pipeline/outline.ts — runOutlinePhase(args), reconcileOutline(rawOutlin
 src/ai/pipeline/reduce.ts — runReduceForSection(args), extractCoveredTermsFromSections(sections)
 src/ai/pipeline/orchestrator.ts — PipelineOrchestrator, defaultOrchestrator, computePreflightEstimate(projectId), regenerateSection(opts), resetTaskToPending(id), resetPhaseToPending(projectId, phase)
 src/state/ui.ts — useUIStore (activeTab, isSettingsOpen, loadedModels, ingestNotice)
-src/ui/* — TopBar, DropZone, SourceList, PageGrid, AccurateTokenButton, ingestPipeline, PromptPanel, PreflightPanel, PipelinePanel, ResultPreviewPanel, SettingsModal
+src/ui/* — TopBar, DropZone, SourceList, PageGrid, AccurateTokenButton, ingestPipeline, PromptPanel, PreflightPanel, PipelinePanel, ResultPreviewPanel, SettingsModal, ApiDiagnosticsPanel
 ## Open issues (max 6 lines)
 - Full inline block editor and outline drag/merge editor in Hasil tab are scheduled for Stage 5.
 ## Next

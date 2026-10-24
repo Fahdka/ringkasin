@@ -96,16 +96,41 @@
   4. **Reset Counter & Tombol "Ulangi fase ini":** Transisi ke `pending` (`resetTaskToPending`, `resetPhaseToPending`, dan `recoverCrashedTasks`) mereset `attempts = 0` dan membersihkan seluruh state error/diagnostik lama. Badge retry tidak pernah ditampilkan pada task berstatus `pending`. Setiap kartu fase di tab Alur dilengkapi tombol **"Ulangi fase ini"**.
   5. **Pemeriksaan Ukuran Berkas `"0 B"`:** Pada `ingestPipeline.ts`, `fileSize` kini mengecek `file.size > 0` sebelum fallback ke `rawBuffer.byteLength` (menangani objek berkas dengan `size: 0`), dan `recomputeSourcePipelines` memulihkan `sizeBytes` secara otomatis dari `fileBuffer.byteLength` atau panjang halaman bila mendapati baris lama bernilai `0`.
 
+### Tahap 3D — Diagnosis Empiris & Adaptasi Parameter per Model
+
+- **Latar Belakang Bukti Uji Pengguna (`gemini-3.5-flash-lite`):**
+  - Setelah penambahan `thinkingConfig: { thinkingBudget: 0 }` pada Tahap 3C, baik jalur skema (`responseJsonSchema`) maupun jalur fallback JSON (`responseMimeType: 'application/json'`) mengembalikan HTTP 400 generik (`"Request contains an invalid argument.", status: "INVALID_ARGUMENT"`) tanpa petunjuk field. Pada implementasi 3C sebelumnya, fallback ke tanpa `thinkingConfig` hanya dijalankan di cabang skema ketika skema tetap disertakan, sehingga bila model menolak baik `responseJsonSchema` maupun `thinkingConfig` secara terpisah, kombinasi bersih (`JSON mode` tanpa `thinkingConfig`) tidak pernah dicoba.
+- **Perbaikan yang Diterapkan:**
+  1. **Alat Diagnosa Empiris (`src/ai/diagnose.ts` & `src/ui/settings/ApiDiagnosticsPanel.tsx`):** Menambahkan tombol **"Diagnosa API"** di modal Pengaturan dengan pemilih model (default: `mapModel`) dan dialog konfirmasi (*"Mengirim sekitar 12 permintaan kecil ke model terpilih"*). Menjalankan 12 probe berurutan dengan jeda 1,5 detik (`1500 ms`) melalui `GeminiProvider.executeRawProbe` (jalur kode SDK, inspeksi respons, dan pemetaan error yang identik dengan produksi):
+     - `P1`: Teks polos tanpa `config`.
+     - `P2`: `+ systemInstruction`.
+     - `P3`: `+ temperature (0.1)` & `maxOutputTokens (3548)`.
+     - `P4`: `+ responseMimeType: 'application/json'` tanpa skema.
+     - `P5`: `+ responseJsonSchema` skema kecil (`{ type: 'object', properties: { a: { type: 'string' } }, required: ['a'] }`).
+     - `P6`: `+ responseJsonSchema` skema `MapOutput` asli (`toGeminiJsonSchema(MapOutput)`).
+     - `P7a–P7e`: Varian thinking di atas baseline P3 satu per satu: tanpa `thinkingConfig` (`P7a`), `{ thinkingBudget: 0 }` (`P7b`), `{ thinkingBudget: 1024 }` (`P7c`), `{ thinkingLevel: 'MINIMAL' }` (`P7d`), dan `{ thinkingLevel: 'LOW' }` (`P7e`).
+     - `P8`: Panggilan Map nyata (`MAP_SYSTEM`, `MapOutput`, sampel teks pendek) memakai konfigurasi terbaik (`bestConfig`) yang lolos dari P1–P7.
+     - Menampilkan tabel hasil (`Probe`, `Parameter`, `Hasil` termasuk status HTTP + pesan API + `error.details` tersanitasi, `finishReason`, `Token in/out/think`, `Durasi`) serta tombol **"Salin hasil"** bebas API key.
+  2. **Profil Kemampuan per Model (`ModelCapabilityProfile` di Dexie `settings`):** Menyimpan `modelCapabilities[model] = { supportsJsonSchema, supportsThinkingBudgetZero, supportsThinkingBudget, supportsThinkingLevel, bestConfig, checkedAt }` di IndexedDB (`settingsRepo.getModelCapability` / `setModelCapability`) serta cache memori runtime di `gemini.ts`. `GeminiProvider` membaca profil ini sebelum memanggil API agar tidak mengirim parameter yang sudah terbukti ditolak.
+  3. **Tangga Fallback Runtime 4 Langkah (`GeminiProvider.generateStructured`):** Saat profil belum ada atau belum lengkap, `generateStructured` menjalankan maksimal 4 percobaan berurutan hanya jika langkah sebelumnya gagal dengan HTTP 400 (`invalid_request`):
+     - `(a)` `a_schema_thinking`: `responseJsonSchema + thinkingConfig` fase.
+     - `(b)` `b_schema_no_thinking`: `responseJsonSchema` tanpa `thinkingConfig`.
+     - `(c)` `c_json_thinking`: `responseMimeType: 'application/json'` + `thinkingConfig` fase.
+     - `(d)` `d_json_no_thinking`: `responseMimeType: 'application/json'` tanpa `thinkingConfig`.
+     - Varian yang berhasil langsung disimpan ke `modelCapabilities[model]` sehingga panggilan berikutnya langsung memakai varian tersebut tanpa membuang kuota percobaan 400. Bila keempat varian gagal HTTP 400, eksekusi berhenti sebagai `invalid_request` dan menggabungkan keempat pesan beserta daftar `attemptedVariants` di `diagnostics`.
+  4. **Adaptasi Jalur Vision (`generateText`) & Outline/Reduce:** `generateText` memeriksa `modelCapabilities[model]` sebelum menyertakan `thinkingConfig` dan otomatis jatuh ke tanpa `thinkingConfig` (`b_text_no_thinking`) bila mendapat HTTP 400, lalu menyimpan `supportsThinkingBudgetZero = false` ke profil model. Outline dan Reduce memakai `generateStructured` dengan logika profil yang sama (termasuk menjaga `thinkingBudget: 1024` pada Reduce apabila `supportsThinkingBudget === true` meskipun `supportsThinkingBudgetZero === false`).
+  5. **Ekstraksi `error.details` & Tampilan Varian di "Detail teknis":** Menambahkan `extractErrorDetails` di `src/ai/gemini.ts` untuk mengekstrak dan mensanitasi array `error.details` (seperti `BadRequest.fieldViolations` atau `ErrorInfo`) dari respons error Google, serta menampilkan `Varian parameter` (`sentParams`), `Varian yang dicoba` (`attemptedVariants`), dan `error.details` di panel **"Detail teknis"** (`src/ui/pipeline/PipelinePanel.tsx`).
+
 ## Keputusan
 
-- **Jalur Skema vs Fallback:** `GeminiProvider.generateStructured` selalu mencoba `responseMimeType: 'application/json'` + `responseJsonSchema` terlebih dahulu. Jika endpoint menolak skema dengan HTTP 400, provider otomatis mengulang panggilan sekali dengan `responseMimeType: 'application/json'` tanpa `responseJsonSchema` (menyertakan JSON Schema di akhir prompt) dan mengandalkan validasi Zod serta *repair loop* di `reduce.ts`.
+- **Jalur Skema vs Fallback Tangga 4 Langkah:** `GeminiProvider.generateStructured` memprioritaskan kombinasi berdasarkan profil kemampuan model (`modelCapabilities[model]`), atau menjalankan tangga 4 langkah `(a) -> (b) -> (c) -> (d)` pada HTTP 400 dan mengingat varian pemenang untuk model tersebut.
 - **Pemilihan Model Dinamis:** Konstanta di `src/config/models.ts` (`FALLBACK_MAP_MODEL`, `FALLBACK_REDUCE_MODEL`) diberi label belum terverifikasi dan hanya dipakai sebagai fallback awal. Saat pengguna menekan "Muat daftar model", `pickDefaultModels` memilih versi tertinggi dari keluarga `flash`/`lite` untuk Map/Vision dan `pro` untuk Outline/Reduce, serta menampilkan peringatan bila model terpilih tidak ada di daftar akun.
 - **ID Node Unik Lintas Proyek:** Primary key `NodeRecord.id` menggunakan format `${projectId}:${chunkHash.slice(0, 12)}-${idx}` sehingga dua proyek yang berbagi chunk identik tetap mendapat manfaat *cache hit* Map tanpa saling menimpa baris di tabel `nodes`.
 
 ## Belum Teruji dengan API Sungguhan
 
-- Seluruh 208 pengujian unit dan integrasi dijalankan menggunakan `FakeProvider` dan `fake-indexeddb` tanpa panggilan jaringan sesuai aturan proyek.
-- Panggilan jaringan nyata ke endpoint Google Gemini (`generateContent`, `countTokens`, `models.list`, `caches.create`) belum dijalankan di CI; skrip `npm run smoke:gemini` (`scripts/smoke-gemini.mjs`) telah disediakan untuk diuji manual oleh pengguna dengan `GEMINI_API_KEY`.
+- Seluruh 223 pengujian unit dan integrasi (25 berkas tes) dijalankan menggunakan `FakeProvider`, klien SDK palsu, dan `fake-indexeddb` tanpa panggilan jaringan sesuai aturan proyek.
+- Panggilan jaringan nyata ke endpoint Google Gemini (`generateContent`, `countTokens`, `models.list`, `caches.create`) serta eksekusi langsung fitur **"Diagnosa API"** terhadap `gemini-3.5-flash-lite` / `gemini-3.8-flash` belum dijalankan di lingkungan tes otomatis; pengguna dapat langsung menjalankannya dari tombol **Pengaturan -> Diagnosa API**.
 
 ## Langkah berikutnya
 

@@ -1,5 +1,5 @@
 import type { z } from 'zod';
-import type { TaskDiagnostics } from '../ai/provider';
+import type { ModelCapabilityProfile, TaskDiagnostics } from '../ai/provider';
 import type { Density, PresetId } from '../config/presets';
 import type { KnowledgeNode, StoredBlock } from '../ast/schema';
 
@@ -177,6 +177,8 @@ export interface SettingsValues {
   explicitCacheMinTokens: number;
   /** Per-model record of failed explicit cache minimum token thresholds learned at runtime. */
   cacheMinTokensByModel: Record<string, number>;
+  /** Per-model empirical capability profile learned from API diagnosis or runtime fallback ladder. */
+  modelCapabilities: Record<string, ModelCapabilityProfile>;
 }
 
 export type SettingsKey = keyof SettingsValues;
