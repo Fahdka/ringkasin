@@ -1,10 +1,13 @@
 import { OUTPUT_CAPS } from '../../config/limits';
-import { pagesRepo, sourcesRepo } from '../../db/repos';
+import { pagesRepo, sourcesRepo, tasksRepo } from '../../db/repos';
 import type { PageRecord } from '../../db/types';
 import { renderPdfPageToJpeg } from '../../ingest/pdf';
 import { recomputeSourcePipelines } from '../../ui/sources/ingestPipeline';
 import { VISION_SYSTEM } from '../prompts';
 import { ProviderError, type AIProvider, type Usage } from '../provider';
+
+export const MISSING_PDF_BUFFER_MESSAGE =
+  'Berkas PDF asli tidak tersimpan. Hapus lalu unggah ulang berkas ini, atau matikan halaman ini.';
 
 export function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -51,10 +54,7 @@ export async function runVisionForPage(args: VisionPageTaskArgs): Promise<Vision
         image: imageBuffer,
       });
     } else {
-      throw new ProviderError(
-        'invalid_output',
-        `Data gambar untuk halaman ${page.index} tidak ditemukan. Unggah ulang berkas sumber.`,
-      );
+      throw new ProviderError('invalid_output', MISSING_PDF_BUFFER_MESSAGE);
     }
   }
 
@@ -103,6 +103,24 @@ export async function rejoinVisionSourcesToChunks(
   const uniqueIds = new Set(sourceIds);
   for (const sourceId of uniqueIds) {
     await recomputeSourcePipelines(sourceId, projectId);
+  }
+}
+
+/**
+ * Disables a vision page (`enabled = false`), transitions its task to `skipped`,
+ * and recomputes the source's cleaning/chunking pipeline.
+ */
+export async function disableVisionPageAndSkipTask(
+  taskId: string,
+  pageId: string,
+): Promise<void> {
+  const page = await pagesRepo.get(pageId);
+  if (page) {
+    await pagesRepo.setEnabled(pageId, false);
+  }
+  await tasksRepo.setStatus(taskId, 'skipped');
+  if (page) {
+    await recomputeSourcePipelines(page.sourceId, page.projectId);
   }
 }
 

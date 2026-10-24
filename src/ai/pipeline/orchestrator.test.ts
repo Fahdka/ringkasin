@@ -14,6 +14,7 @@ import {
 } from '../../db/repos';
 import { sha256Hex } from '../../lib/hash';
 import { FakeProvider } from '../fake';
+import { TIER_UNAVAILABLE_MESSAGE } from '../gemini';
 import { ProviderError } from '../provider';
 import {
   buildTaskId,
@@ -21,6 +22,7 @@ import {
   PipelineOrchestrator,
   regenerateSection,
 } from './orchestrator';
+import { MISSING_PDF_BUFFER_MESSAGE } from './vision';
 
 describe('PipelineOrchestrator & resilience', () => {
   const projectId = 'proj-orch';
@@ -423,6 +425,108 @@ describe('PipelineOrchestrator & resilience', () => {
     expect(ledger.map.calls).toBe(20);
     expect(ledger.outline.calls).toBe(1);
     expect(ledger.reduce.calls).toBe(5);
+  });
+
+  it('does not block Map, Outline, and Reduce when a Vision page fails (missing fileBuffer) and records visionSkippedSummary + human labels', async () => {
+    await seedSourceAndChunks('src-vis', 1, 2);
+
+    // Mark page 2 as needsVision = true while source has no fileBuffer
+    const page2 = await pagesRepo.get('src-vis-p2');
+    await pagesRepo.put({
+      ...page2!,
+      needsVision: true,
+    });
+
+    const provider = new FakeProvider();
+    provider.enqueueStructured({ nodes: [makeNodePayload('Topik Halaman 1')] });
+    provider.enqueueStructured({
+      sections: [
+        {
+          title: 'Seksi Tetap Jalan',
+          nodeIds: ['placeholder-replaced-by-repair'],
+        },
+      ],
+    });
+    provider.enqueueStructured(makeSectionPayload('Seksi Tetap Jalan'));
+
+    const orchestrator = new PipelineOrchestrator();
+    const states: { visionSkippedSummary: string | null }[] = [];
+
+    await orchestrator.run({
+      projectId,
+      provider,
+      onStateChange: (st) => {
+        states.push({ visionSkippedSummary: st.visionSkippedSummary });
+      },
+    });
+
+    // Vision task failed with 1 attempt (no retry) and human label
+    const visionTask = await tasksRepo.get(buildTaskId(projectId, 'vision', 'src-vis-p2'));
+    expect(visionTask?.status).toBe('error');
+    expect(visionTask?.attempts).toBe(1);
+    expect(visionTask?.error).toBe(MISSING_PDF_BUFFER_MESSAGE);
+    expect(visionTask?.label).toBe('Vision, hal. 2 (src-vis.pdf)');
+
+    // Map, Outline, and Reduce still completed!
+    const allTasks = await tasksRepo.listByProject(projectId);
+    const mapTask = allTasks.find((t) => t.phase === 'map');
+    const outlineTask = allTasks.find((t) => t.phase === 'outline');
+    const reduceTask = allTasks.find((t) => t.phase === 'reduce');
+
+    expect(mapTask?.status).toBe('done');
+    expect(mapTask?.label).toBe('Map, chunk 1 (hal. 1-1)');
+    expect(outlineTask?.status).toBe('done');
+    expect(outlineTask?.label).toBe('Outline');
+    expect(reduceTask?.status).toBe('done');
+    expect(reduceTask?.label).toBe('Reduce, Seksi Tetap Jalan');
+
+    // Summary mentions skipped/failed vision page
+    expect(
+      states.some((s) => s.visionSkippedSummary?.includes('hal. 2 (src-vis.pdf)')),
+    ).toBe(true);
+  });
+
+  it('stops/pauses pool without retrying on free-tier model unavailability error and records redacted retry diagnostics on transient 429', async () => {
+    await seedSourceAndChunks('src-tier', 1);
+
+    const secretKey = 'AIzaSySecretKeyInTest999888777';
+    const provider = new FakeProvider();
+    // 1st call: transient 429 containing leaked key in message -> should retry once and redact key in task retry metadata
+    provider.enqueueError(
+      new ProviderError(
+        'rate_limit',
+        `429 Rate limit exceeded for key=${secretKey}`,
+        429,
+        50,
+      ),
+    );
+    // 2nd call: tier unavailability quota error -> should pause immediately with TIER_UNAVAILABLE_MESSAGE
+    provider.enqueueError(new ProviderError('quota', TIER_UNAVAILABLE_MESSAGE, 429));
+
+    const orchestrator = new PipelineOrchestrator();
+    const pauseReasons: string[] = [];
+
+    await orchestrator.run({
+      projectId,
+      provider,
+      retryOptions: {
+        rng: () => 0.5,
+        sleep: async () => {},
+      },
+      onStateChange: (st) => {
+        if (st.isPaused && st.pauseReason) {
+          pauseReasons.push(st.pauseReason);
+          orchestrator.cancel();
+        }
+      },
+    });
+
+    expect(pauseReasons).toContain(TIER_UNAVAILABLE_MESSAGE);
+
+    const tasks = await tasksRepo.listByProject(projectId);
+    for (const t of tasks) {
+      expect(JSON.stringify(t)).not.toContain(secretKey);
+    }
   });
 });
 

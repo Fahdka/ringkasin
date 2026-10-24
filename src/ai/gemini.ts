@@ -2,6 +2,7 @@ import { GoogleGenAI, type Part as SdkPart } from '@google/genai';
 import type { z } from 'zod';
 import {
   ProviderError,
+  redactApiKey,
   type AIProvider,
   type GenerateRequest,
   type GenerateResult,
@@ -100,14 +101,49 @@ function extractStatus(err: unknown): number | undefined {
   return undefined;
 }
 
-export function mapToProviderError(err: unknown, signal?: AbortSignal): ProviderError {
-  if (err instanceof ProviderError) return err;
+export const TIER_UNAVAILABLE_MESSAGE =
+  'Model ini tidak tersedia di tier gratis. Ganti ke Mode Gratis atau aktifkan billing di AI Studio.';
+
+export function isModelUnavailableInTierError(message: string, status?: number): boolean {
+  if (
+    /tidak tersedia di tier gratis|not available (?:in|on) (?:the )?free tier|free.?tier.*not (?:available|supported)|limit\s*:\s*0\b|"quota_limit_value"\s*:\s*"0"|free_tier_requests.*limit.*0/i.test(
+      message,
+    )
+  ) {
+    return true;
+  }
+  if (
+    (status === 403 || status === 429) &&
+    /free.?tier|billing.*required.*model|model.*requires.*billing/i.test(message)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function mapToProviderError(
+  err: unknown,
+  signal?: AbortSignal,
+  knownKey?: string,
+): ProviderError {
+  if (err instanceof ProviderError) {
+    if (knownKey && err.message.includes(knownKey)) {
+      return new ProviderError(
+        err.kind,
+        redactApiKey(err.message, knownKey),
+        err.status,
+        err.retryAfterMs,
+      );
+    }
+    return err;
+  }
 
   if (signal?.aborted) {
     return new ProviderError('aborted', 'Permintaan dibatalkan oleh pengguna.');
   }
 
-  const message = err instanceof Error ? err.message : String(err ?? 'Kesalahan tidak dikenal');
+  const rawMessage = err instanceof Error ? err.message : String(err ?? 'Kesalahan tidak dikenal');
+  const message = redactApiKey(rawMessage, knownKey);
   const name = err instanceof Error ? err.name : '';
 
   if (name === 'AbortError' || /\babort(ed)?\b/i.test(message)) {
@@ -116,6 +152,10 @@ export function mapToProviderError(err: unknown, signal?: AbortSignal): Provider
 
   const status = extractStatus(err);
   const retryAfterMs = parseRetryAfterMs(err);
+
+  if (isModelUnavailableInTierError(message, status)) {
+    return new ProviderError('quota', TIER_UNAVAILABLE_MESSAGE, status ?? 429);
+  }
 
   if (
     status === 401 ||
@@ -211,9 +251,11 @@ function isSchemaRejectionError(err: unknown): boolean {
 
 export class GeminiProvider implements AIProvider {
   readonly id = 'gemini';
+  private readonly apiKey: string;
   private readonly client: GoogleGenAI;
 
   constructor(apiKey: string, client?: GoogleGenAI) {
+    this.apiKey = apiKey;
     this.client = client ?? new GoogleGenAI({ apiKey });
   }
 
@@ -312,10 +354,10 @@ export class GeminiProvider implements AIProvider {
             },
           });
         } catch (fallbackErr: unknown) {
-          throw mapToProviderError(fallbackErr, req.signal);
+          throw mapToProviderError(fallbackErr, req.signal, this.apiKey);
         }
       } else {
-        throw mapToProviderError(err, req.signal);
+        throw mapToProviderError(err, req.signal, this.apiKey);
       }
     }
 
@@ -362,7 +404,7 @@ export class GeminiProvider implements AIProvider {
       });
       return this.inspectResponseAndExtractText(rawResponse);
     } catch (err: unknown) {
-      throw mapToProviderError(err, req.signal);
+      throw mapToProviderError(err, req.signal, this.apiKey);
     }
   }
 
@@ -374,7 +416,7 @@ export class GeminiProvider implements AIProvider {
       });
       return response.totalTokens ?? 0;
     } catch (err: unknown) {
-      throw mapToProviderError(err);
+      throw mapToProviderError(err, undefined, this.apiKey);
     }
   }
 
@@ -447,7 +489,7 @@ export class GeminiProvider implements AIProvider {
 
       return filtered;
     } catch (err: unknown) {
-      throw mapToProviderError(err);
+      throw mapToProviderError(err, undefined, this.apiKey);
     }
   }
 
@@ -475,7 +517,7 @@ export class GeminiProvider implements AIProvider {
         : Date.now() + args.ttlSeconds * 1000;
       return { name, expiresAt };
     } catch (err: unknown) {
-      throw mapToProviderError(err);
+      throw mapToProviderError(err, undefined, this.apiKey);
     }
   }
 
@@ -483,7 +525,7 @@ export class GeminiProvider implements AIProvider {
     try {
       await this.client.caches.delete({ name });
     } catch (err: unknown) {
-      throw mapToProviderError(err);
+      throw mapToProviderError(err, undefined, this.apiKey);
     }
   }
 }

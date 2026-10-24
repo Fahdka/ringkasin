@@ -4,6 +4,8 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  HardDrive,
+  Info,
   KeyRound,
   Loader2,
   RefreshCw,
@@ -15,20 +17,24 @@ import { GeminiProvider } from '../../ai/gemini';
 import type { AIProvider } from '../../ai/provider';
 import {
   DEFAULT_EXPLICIT_CACHE_MIN_TOKENS,
+  DEFAULT_MODEL_MODE,
+  FALLBACK_FREE_MAP_MODEL,
   FALLBACK_MAP_MODEL,
   FALLBACK_MODELS,
-  FALLBACK_REDUCE_MODEL,
-  FALLBACK_VISION_MODEL,
+  MODE_META,
+  detectModelMode,
   isModelInList,
-  pickDefaultModels,
+  pickModelsForMode,
+  type ModelMode,
   type ModelOption,
 } from '../../config/models';
 import { projectsRepo, settingsRepo, sourcesRepo } from '../../db/repos';
 import type { ThemeMode } from '../../db/types';
+import { formatBytes } from '../../lib/format';
 import { useUIStore } from '../../state/ui';
 import { recomputeSourcePipelines } from '../sources/ingestPipeline';
 
-export function applyThemeToDom(theme: ThemeMode): void {
+export function syncDocumentTheme(theme: ThemeMode): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   root.classList.remove('light', 'dark');
@@ -57,9 +63,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const [apiKey, setApiKey] = useState('');
   const [showKey, setShowKey] = useState(false);
-  const [mapModel, setMapModel] = useState(FALLBACK_MAP_MODEL);
-  const [reduceModel, setReduceModel] = useState(FALLBACK_REDUCE_MODEL);
-  const [visionModel, setVisionModel] = useState(FALLBACK_VISION_MODEL);
+  const [modelMode, setModelMode] = useState<ModelMode>(DEFAULT_MODEL_MODE);
+  const [mapModel, setMapModel] = useState(FALLBACK_FREE_MAP_MODEL);
+  const [reduceModel, setReduceModel] = useState(FALLBACK_MAP_MODEL);
+  const [visionModel, setVisionModel] = useState(FALLBACK_FREE_MAP_MODEL);
   const [theme, setTheme] = useState<ThemeMode>('system');
   const [outputLang, setOutputLang] = useState<'id' | 'source'>('id');
   const [dropBibliography, setDropBibliography] = useState(true);
@@ -68,6 +75,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [explicitCacheMinTokens, setExplicitCacheMinTokens] = useState(
     DEFAULT_EXPLICIT_CACHE_MIN_TOKENS,
   );
+  const [storageEstimate, setStorageEstimate] = useState<{
+    usage?: number;
+    quota?: number;
+  } | null>(null);
+  const [isClearingBuffers, setIsClearingBuffers] = useState(false);
 
   const [isLoadingModels, setIsLoadingModels] = useState(false);
   const [isTestingConnection, setIsTestingConnection] = useState(false);
@@ -82,6 +94,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     (async () => {
       const [
         storedKey,
+        storedMode,
         storedMap,
         storedReduce,
         storedVision,
@@ -93,9 +106,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         project,
       ] = await Promise.all([
         settingsRepo.getOr('apiKey', ''),
-        settingsRepo.getOr('mapModel', FALLBACK_MAP_MODEL),
-        settingsRepo.getOr('reduceModel', FALLBACK_REDUCE_MODEL),
-        settingsRepo.getOr('visionModel', FALLBACK_VISION_MODEL),
+        settingsRepo.getOr('modelMode', DEFAULT_MODEL_MODE),
+        settingsRepo.getOr('mapModel', FALLBACK_FREE_MAP_MODEL),
+        settingsRepo.getOr('reduceModel', FALLBACK_MAP_MODEL),
+        settingsRepo.getOr('visionModel', FALLBACK_FREE_MAP_MODEL),
         settingsRepo.getOr('theme', 'system'),
         settingsRepo.getOr('dropBibliography', true),
         settingsRepo.getOr('imageGrayscale', false),
@@ -104,8 +118,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         projectsRepo.get(projectId),
       ]);
 
+      let est: { usage?: number; quota?: number } | null = null;
+      if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+        try {
+          est = await navigator.storage.estimate();
+        } catch {
+          est = null;
+        }
+      }
+
       if (!mounted) return;
       setApiKey(storedKey);
+      setModelMode(storedMode);
       setMapModel(storedMap);
       setReduceModel(storedReduce);
       setVisionModel(storedVision);
@@ -114,6 +138,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setImageGrayscale(storedGray);
       setImageBoostContrast(storedContrast);
       setExplicitCacheMinTokens(storedCacheMin);
+      setStorageEstimate(est);
       if (project) {
         setOutputLang(project.outputLang);
       }
@@ -150,6 +175,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     });
   };
 
+  const handleSelectMode = async (mode: 'free' | 'quality') => {
+    setModelMode(mode);
+    const picked = pickModelsForMode(modelChoices, mode);
+    setMapModel(picked.mapModel);
+    setReduceModel(picked.reduceModel);
+    setVisionModel(picked.visionModel);
+    await Promise.all([
+      settingsRepo.set('modelMode', mode),
+      settingsRepo.set('mapModel', picked.mapModel),
+      settingsRepo.set('reduceModel', picked.reduceModel),
+      settingsRepo.set('visionModel', picked.visionModel),
+    ]);
+  };
+
   const handleLoadModels = async () => {
     const provider = resolveProvider();
     if (!provider) {
@@ -168,18 +207,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setLoadedModels(list);
 
       if (list.length > 0) {
-        const picked = pickDefaultModels(list);
+        const targetMode: 'free' | 'quality' = modelMode === 'quality' ? 'quality' : 'free';
+        const picked = pickModelsForMode(list, targetMode);
+        setModelMode(targetMode);
         setMapModel(picked.mapModel);
         setReduceModel(picked.reduceModel);
         setVisionModel(picked.visionModel);
         await Promise.all([
+          settingsRepo.set('modelMode', targetMode),
           settingsRepo.set('mapModel', picked.mapModel),
           settingsRepo.set('reduceModel', picked.reduceModel),
           settingsRepo.set('visionModel', picked.visionModel),
         ]);
         setStatusNotice({
           kind: 'success',
-          text: `Berhasil memuat ${list.length} model. Default dipilih otomatis: Map/Vision (${picked.mapModel}), Reduce (${picked.reduceModel}).`,
+          text: `Berhasil memuat ${list.length} model (${MODE_META[targetMode].label}). Dipilih: Map/Vision (${picked.mapModel}), Reduce (${picked.reduceModel}).`,
         });
       } else {
         setStatusNotice({
@@ -228,16 +270,54 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     key: 'mapModel' | 'reduceModel' | 'visionModel',
     value: string,
   ) => {
+    const nextMap = key === 'mapModel' ? value : mapModel;
+    const nextReduce = key === 'reduceModel' ? value : reduceModel;
+    const nextVision = key === 'visionModel' ? value : visionModel;
+
     if (key === 'mapModel') setMapModel(value);
     if (key === 'reduceModel') setReduceModel(value);
     if (key === 'visionModel') setVisionModel(value);
-    await settingsRepo.set(key, value.trim());
+
+    const detected = detectModelMode(
+      { mapModel: nextMap, reduceModel: nextReduce, visionModel: nextVision },
+      modelChoices,
+    );
+    setModelMode(detected);
+
+    await Promise.all([
+      settingsRepo.set(key, value.trim()),
+      settingsRepo.set('modelMode', detected),
+    ]);
+  };
+
+  const handleClearFileBuffers = async () => {
+    setIsClearingBuffers(true);
+    try {
+      const clearedCount = await sourcesRepo.clearAllFileBuffers();
+      if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+        try {
+          const est = await navigator.storage.estimate();
+          setStorageEstimate(est);
+        } catch {
+          // ignore
+        }
+      }
+      setStatusNotice({
+        kind: 'success',
+        text:
+          clearedCount > 0
+            ? `Data berkas PDF asli dari ${clearedCount} sumber berhasil dihapus untuk menghemat penyimpanan.`
+            : 'Tidak ada data berkas PDF asli yang tersimpan saat ini.',
+      });
+    } finally {
+      setIsClearingBuffers(false);
+    }
   };
 
   const handleThemeChange = async (next: ThemeMode) => {
     setTheme(next);
     await settingsRepo.set('theme', next);
-    applyThemeToDom(next);
+    syncDocumentTheme(next);
   };
 
   const handleOutputLangChange = async (next: 'id' | 'source') => {
@@ -444,18 +524,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {/* Bagian 2: Model & Routing */}
           <section className="space-y-3 pt-3 border-t border-line">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <div>
                 <h3 className="font-semibold text-fg">Pemilihan Model (Tiered Map-Reduce)</h3>
                 <p className="text-[12px] text-muted">
-                  Muat daftar model dari akun Anda untuk memilih versi terbaru secara otomatis.
+                  Pilih mode tier API key Anda atau muat daftar model dari akun.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => void handleLoadModels()}
                 disabled={isLoadingModels}
-                className="h-8 px-3 bg-primary text-primary-fg rounded-md text-[12px] font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+                className="h-8 px-3 bg-primary text-primary-fg rounded-md text-[12px] font-medium inline-flex items-center gap-1.5 disabled:opacity-50 shrink-0"
               >
                 {isLoadingModels ? (
                   <Loader2 size={13} className="animate-spin" />
@@ -464,6 +544,56 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
                 <span>Muat daftar model</span>
               </button>
+            </div>
+
+            {/* Segmented Mode Control */}
+            <div className="space-y-2">
+              <div
+                role="radiogroup"
+                aria-label="Mode Pemilihan Model"
+                className="inline-flex items-center p-1 bg-app border border-line rounded-md gap-1"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={modelMode === 'free'}
+                  onClick={() => void handleSelectMode('free')}
+                  className={`h-7 px-3 rounded text-[12px] font-medium transition-colors ${
+                    modelMode === 'free'
+                      ? 'bg-primary text-primary-fg'
+                      : 'text-muted hover:text-fg'
+                  }`}
+                >
+                  Mode Gratis
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={modelMode === 'quality'}
+                  onClick={() => void handleSelectMode('quality')}
+                  className={`h-7 px-3 rounded text-[12px] font-medium transition-colors ${
+                    modelMode === 'quality'
+                      ? 'bg-primary text-primary-fg'
+                      : 'text-muted hover:text-fg'
+                  }`}
+                >
+                  Mode Kualitas
+                </button>
+                {modelMode === 'custom' && (
+                  <span
+                    role="radio"
+                    aria-checked={true}
+                    className="h-7 px-3 rounded text-[12px] font-medium inline-flex items-center bg-surface border border-line text-fg"
+                  >
+                    Kustom
+                  </span>
+                )}
+              </div>
+
+              <div className="p-2.5 rounded-md border border-line bg-app/60 text-[12px] text-muted flex items-start gap-2">
+                <Info size={14} className="shrink-0 mt-0.5 text-fg" />
+                <span>{MODE_META[modelMode].info}</span>
+              </div>
             </div>
 
             {renderModelField(
@@ -583,6 +713,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onChange={(e) => void handleCacheMinTokensChange(e.target.value)}
                 className="w-28 h-8 px-2.5 bg-app border border-line rounded-md font-mono text-[12px] text-right tabular-nums"
               />
+            </div>
+
+            {/* Penyimpanan Lokal & Berkas PDF Asli */}
+            <div className="pt-3 border-t border-line flex items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-1.5 text-[12px] font-medium text-fg">
+                  <HardDrive size={13} className="text-muted" />
+                  <span>Penyimpanan Perangkat (IndexedDB)</span>
+                </div>
+                <p className="text-[11px] text-muted">
+                  {storageEstimate?.usage !== undefined ? (
+                    <>
+                      Terpakai:{' '}
+                      <span className="font-mono font-medium text-fg">
+                        {formatBytes(storageEstimate.usage)}
+                      </span>
+                      {storageEstimate.quota ? (
+                        <> dari kuota {formatBytes(storageEstimate.quota)}</>
+                      ) : null}
+                      .{' '}
+                    </>
+                  ) : null}
+                  Berkas PDF asli (hingga 25 MB) disimpan agar halaman Vision dapat dirender ulang.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleClearFileBuffers()}
+                disabled={isClearingBuffers}
+                className="h-8 px-3 border border-line rounded-md text-[12px] font-medium hover:bg-app inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+              >
+                <Trash2 size={13} />
+                <span>Hapus data berkas asli</span>
+              </button>
             </div>
           </section>
         </div>

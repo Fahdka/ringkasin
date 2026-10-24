@@ -1,6 +1,7 @@
 import React from 'react';
 import { Play, Sparkles } from 'lucide-react';
 import type { PreflightEstimate } from '../../ai/pipeline/orchestrator';
+import { MODE_META } from '../../config/models';
 import type { TaskPhase } from '../../db/types';
 import { formatNumber } from '../../lib/format';
 
@@ -26,6 +27,7 @@ export const PreflightPanel: React.FC<PreflightPanelProps> = ({
 }) => {
   const canStart =
     !isRunning && (estimate.totalRequests > 0 || estimate.phases.map.cachedRequests > 0);
+  const modeInfo = MODE_META[estimate.modelMode] ?? MODE_META.free;
 
   return (
     <section
@@ -36,6 +38,9 @@ export const PreflightPanel: React.FC<PreflightPanelProps> = ({
         <div className="flex items-center gap-2">
           <Sparkles size={15} className="text-muted" />
           <h3 className="text-[14px] font-semibold text-fg">Estimasi Pre-flight</h3>
+          <span className="px-2 py-0.5 rounded border border-line bg-app text-[11px] font-medium text-fg">
+            {modeInfo.label}
+          </span>
         </div>
 
         <div className="flex items-center gap-3 text-[12px] font-mono">
@@ -57,6 +62,7 @@ export const PreflightPanel: React.FC<PreflightPanelProps> = ({
           <thead>
             <tr className="border-b border-line text-muted">
               <th className="py-1.5 pr-3 font-medium">Fase</th>
+              <th className="py-1.5 px-3 font-medium">Model</th>
               <th className="py-1.5 px-3 font-medium text-right">Permintaan</th>
               <th className="py-1.5 px-3 font-medium text-right">Estimasi Token Masuk</th>
               <th className="py-1.5 pl-3 font-medium text-right">Cap Keluaran / Req</th>
@@ -68,6 +74,7 @@ export const PreflightPanel: React.FC<PreflightPanelProps> = ({
               return (
                 <tr key={phase}>
                   <td className="py-1.5 pr-3 font-sans text-fg">{PHASE_LABELS[phase]}</td>
+                  <td className="py-1.5 px-3 text-muted">{p.model}</td>
                   <td className="py-1.5 px-3 text-right">
                     {p.requests} req
                     {p.cachedRequests > 0 ? ` (+${p.cachedRequests} cache)` : ''}
@@ -84,7 +91,7 @@ export const PreflightPanel: React.FC<PreflightPanelProps> = ({
           </tbody>
           <tfoot>
             <tr className="border-t border-line font-mono font-semibold text-fg">
-              <td className="pt-2 pr-3 font-sans">
+              <td className="pt-2 pr-3 font-sans" colSpan={2}>
                 Total ({estimate.visionPagesCount} halaman Vision)
               </td>
               <td className="pt-2 px-3 text-right">{estimate.totalRequests} req</td>
@@ -116,4 +123,3 @@ export const PreflightPanel: React.FC<PreflightPanelProps> = ({
     </section>
   );
 };
-

@@ -56,6 +56,27 @@
   - `pdf.ts` & `ingestPipeline.ts`: penyalinan `buffer.slice(0)` sebelum dikirim ke worker `pdfjs`, penyimpanan `fileBuffer` pada `SourceRecord` untuk PDF yang memiliki halaman `needsVision`, penanganan `QuotaExceededError`, dan polyfill `Map.prototype.getOrInsertComputed` untuk `pdfjs-dist` v6.
   - Skrip manual opsional `scripts/smoke-gemini.mjs` (`npm run smoke:gemini`).
 
+### Tahap 3B — Perbaikan Hasil Uji API Sungguhan & Dua Mode Model
+
+- **Vision PDF & Penyimpanan `fileBuffer`:**
+  - Kegagalan halaman Vision akibat ketiadaan `fileBuffer` maupun `page.image` kini bersifat deterministik (`ProviderError('invalid_output')` — 0 percobaan ulang otomatis) dengan pesan jelas: *"Berkas PDF asli tidak tersimpan. Hapus lalu unggah ulang berkas ini, atau matikan halaman ini."*
+  - Baris task Vision yang gagal menyediakan tombol **"Matikan halaman ini"** (`disableVisionPageAndSkipTask`) yang menonaktifkan halaman, mengubah task menjadi `skipped`, dan menghitung ulang chunk sumber.
+  - Kegagalan halaman Vision tidak lagi memblokir fase Map, Outline, dan Reduce untuk halaman/sumber lain; akhir fase menampilkan ringkasan halaman Vision yang dilewati (`visionSkippedSummary`).
+  - `ingestFile` kini menyimpan `fileBuffer` untuk **semua** PDF berukuran hingga `INGEST_LIMITS.maxStoredPdfBufferBytes` (default 25 MB di `src/config/limits.ts`) agar halaman yang ditandai pengguna belakangan tetap dapat dirender setelah refresh. Untuk PDF > 25 MB, `fileBuffer` tidak disimpan dan pemberitahuan ditampilkan di UI.
+  - Layar Pengaturan menampilkan estimasi pemakaian penyimpanan (`navigator.storage.estimate` bila tersedia) beserta tombol **"Hapus data berkas asli"** (`sourcesRepo.clearAllFileBuffers()`).
+- **Label Task Terbaca Manusia & Transparansi Retry di Tab Alur:**
+  - Label task menampilkan `"Vision, hal. 20 (nama-berkas.pdf)"`, `"Map, chunk N (hal. a-b)"`, `"Outline"`, dan `"Reduce, <judul seksi>"`; ID mentah (`refId`) hanya ditampilkan sebagai atribut `title`/tooltip.
+  - Untuk task dengan `attempts > 1`, baris task menampilkan alasan kegagalan terakhir (`lastErrorKind`, status HTTP bila ada, dan pesan ringkas yang sudah disanitasi) serta hitung mundur menunggu percobaan berikutnya (`retryUntil`).
+- **Mode Gratis (`free`, default), Mode Kualitas (`quality`), dan Status Kustom (`custom`):**
+  - Kontrol segmented di atas pemilihan model pada Pengaturan (`src/config/models.ts` & `src/config/limits.ts`), disimpan di `settingsRepo` (`modelMode`).
+  - **Mode Gratis:** Map & Vision memilih model `flash-lite` terbaru dari daftar akun (fallback `flash` terbaru); Outline & Reduce memilih model `flash` terbaru (**bukan** `pro`). Konkurensi: Map 2, Vision 1, Outline 1, Reduce 1.
+  - **Mode Kualitas:** Map & Vision memilih model `flash` terbaru; Outline & Reduce memilih model `pro`/flagship terbaru dari daftar akun. Konkurensi: Map 3, Vision 2, Outline 1, Reduce 2.
+  - **Kustom:** Aktif otomatis bila pengguna mengubah ID model secara manual di luar pilihan mode.
+  - Panel Pre-flight menampilkan badge mode aktif beserta kolom model untuk setiap fase.
+  - Kesalahan model tidak tersedia di tier gratis (`limit: 0`, izin ditolak untuk tier, atau pesan *"not available on the free tier"*) dipetakan ke `ProviderError('quota', TIER_UNAVAILABLE_MESSAGE)` tanpa retry dan langsung menjeda pool dengan pesan: *"Model ini tidak tersedia di tier gratis. Ganti ke Mode Gratis atau aktifkan billing di AI Studio."*
+- **Keamanan & Sanitasi API Key:**
+  - `redactApiKey` menyensor pola `AIza...`, parameter `key=...`/`api_key=...`, dan nilai API key aktif dari seluruh pesan `ProviderError`, `task.error`, dan metadata retry sebelum disimpan ke Dexie atau ditampilkan di UI.
+
 ## Keputusan
 
 - **Jalur Skema vs Fallback:** `GeminiProvider.generateStructured` selalu mencoba `responseMimeType: 'application/json'` + `responseJsonSchema` terlebih dahulu. Jika endpoint menolak skema dengan HTTP 400, provider otomatis mengulang panggilan sekali dengan `responseMimeType: 'application/json'` tanpa `responseJsonSchema` (menyertakan JSON Schema di akhir prompt) dan mengandalkan validasi Zod serta *repair loop* di `reduce.ts`.

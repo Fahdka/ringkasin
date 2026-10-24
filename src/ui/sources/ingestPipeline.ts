@@ -1,4 +1,5 @@
 import { nanoid } from 'nanoid';
+import { INGEST_LIMITS } from '../../config/limits';
 import { db } from '../../db/db';
 import { chunksRepo, pagesRepo, projectsRepo, settingsRepo, sourcesRepo } from '../../db/repos';
 import type { PageRecord, SourceRecord } from '../../db/types';
@@ -6,6 +7,7 @@ import { cleanSource } from '../../ingest/clean';
 import { dedupParagraphs, type DedupItem } from '../../ingest/dedup';
 import { chunkSource } from '../../ingest/chunk';
 import { routeAndParseFile } from '../../ingest/router';
+import { useUIStore } from '../../state/ui';
 
 export async function getOrCreateDefaultProject(): Promise<string> {
   const recent = await projectsRepo.listRecent();
@@ -136,14 +138,16 @@ export async function recomputeSourcePipelines(sourceId: string, projectId: stri
  * Ingests a new file into the database, executes clean/dedup/chunk, and persists immediately.
  */
 export async function ingestFile(
-  file: File | { name: string; buffer: ArrayBuffer; mimeType: string },
+  file: File | { name: string; buffer: ArrayBuffer; mimeType: string; size?: number },
   projectId: string,
   onProgress?: (curr: number, total: number) => void,
+  maxStoredPdfBufferBytes: number = INGEST_LIMITS.maxStoredPdfBufferBytes,
 ): Promise<string> {
   const fileName = file.name;
   const mimeType = 'type' in file ? file.type : file.mimeType;
   const rawBuffer = 'arrayBuffer' in file ? await file.arrayBuffer() : file.buffer;
-  const fileSize = 'size' in file ? file.size : rawBuffer.byteLength;
+  const fileSize =
+    'size' in file && typeof file.size === 'number' ? file.size : rawBuffer.byteLength;
   const preservedPdfBuffer = rawBuffer.slice(0);
 
   const imageGrayscale = await settingsRepo.getOr('imageGrayscale', false);
@@ -160,7 +164,15 @@ export async function ingestFile(
   const sourceId = nanoid();
   const existingSources = await sourcesRepo.listByProject(projectId);
   const order = existingSources.length;
-  const hasVisionPages = document.pages.some((p) => p.needsVision);
+
+  const canStorePdfBuffer = kind === 'pdf' && fileSize <= maxStoredPdfBufferBytes;
+  if (kind === 'pdf' && !canStorePdfBuffer) {
+    useUIStore
+      .getState()
+      .setIngestNotice(
+        `Berkas "${fileName}" melebihi batas penyimpanan lokal (25 MB). Fitur Vision tidak tersedia untuk berkas ini setelah sesi berakhir.`,
+      );
+  }
 
   const sourceRecord: SourceRecord = {
     id: sourceId,
@@ -174,7 +186,7 @@ export async function ingestFile(
     pageCount: document.pageCount,
     rawTokens: document.rawTokens,
     cleanTokens: document.rawTokens,
-    ...(kind === 'pdf' && hasVisionPages ? { fileBuffer: preservedPdfBuffer } : {}),
+    ...(canStorePdfBuffer ? { fileBuffer: preservedPdfBuffer } : {}),
     createdAt: Date.now(),
   };
 

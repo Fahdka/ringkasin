@@ -1,15 +1,23 @@
 import 'fake-indexeddb/auto';
 import { PDFDocument } from 'pdf-lib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { INGEST_LIMITS } from '../../config/limits';
 import { db } from '../../db/db';
-import { chunksRepo, pagesRepo, sourcesRepo } from '../../db/repos';
+import { chunksRepo, pagesRepo, sourcesRepo, tasksRepo } from '../../db/repos';
 import { renderPdfPageToJpeg } from '../../ingest/pdf';
+import { useUIStore } from '../../state/ui';
 import {
   getOrCreateDefaultProject,
   ingestFile,
 } from '../../ui/sources/ingestPipeline';
 import { FakeProvider } from '../fake';
-import { rejoinVisionSourcesToChunks, runVisionForPage } from './vision';
+import { withRetry } from '../retry';
+import {
+  disableVisionPageAndSkipTask,
+  MISSING_PDF_BUFFER_MESSAGE,
+  rejoinVisionSourcesToChunks,
+  runVisionForPage,
+} from './vision';
 
 async function createTwoPageFixturePdf(): Promise<ArrayBuffer> {
   const pdfDoc = await PDFDocument.create();
@@ -144,6 +152,153 @@ describe('Vision PDF pathway across upload and simulated browser refresh', () =>
         projectId,
       ),
     ).rejects.toThrow(/Penyimpanan peramban penuh \(QuotaExceededError\)/);
+  });
+
+  it('reproduces PDF without fileBuffer and needsVision page: fails deterministically without retry and supports disableVisionPageAndSkipTask', async () => {
+    const projectId = await getOrCreateDefaultProject();
+    const sourceId = 'src-legacy-no-buffer';
+
+    await sourcesRepo.put({
+      id: sourceId,
+      projectId,
+      name: 'kuliah-lama.pdf',
+      kind: 'pdf',
+      mime: 'application/pdf',
+      sizeBytes: 50_000,
+      enabled: true,
+      order: 0,
+      pageCount: 2,
+      rawTokens: 200,
+      cleanTokens: 180,
+      createdAt: Date.now(),
+      // Intentionally no fileBuffer (simulating PDF uploaded before fileBuffer persistence or > 25 MB)
+    });
+
+    const page2Id = `${sourceId}-p20`;
+    await pagesRepo.bulkPut([
+      {
+        id: `${sourceId}-p1`,
+        sourceId,
+        projectId,
+        index: 1,
+        rawText: 'Halaman pertama dengan teks panjang tentang basis data relasional dan normalisasi.',
+        cleanText: 'Halaman pertama dengan teks panjang tentang basis data relasional dan normalisasi.',
+        enabled: true,
+        needsVision: false,
+        visionMarked: false,
+        tokens: 150,
+      },
+      {
+        id: page2Id,
+        sourceId,
+        projectId,
+        index: 20,
+        rawText: 'Scan',
+        cleanText: 'Scan',
+        enabled: true,
+        needsVision: true,
+        visionMarked: false,
+        tokens: 2,
+      },
+    ]);
+
+    const taskId = `${projectId}:vision:${page2Id}`;
+    await tasksRepo.put({
+      id: taskId,
+      projectId,
+      phase: 'vision',
+      status: 'running',
+      refId: page2Id,
+      label: 'Vision, hal. 20 (kuliah-lama.pdf)',
+      attempts: 1,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    const provider = new FakeProvider();
+    const page2 = (await pagesRepo.get(page2Id))!;
+
+    let attemptCount = 0;
+    await expect(
+      withRetry(async () => {
+        attemptCount += 1;
+        return runVisionForPage({
+          page: page2,
+          model: 'gemini-2.5-flash-lite',
+          provider,
+        });
+      }),
+    ).rejects.toMatchObject({
+      kind: 'invalid_output',
+      message: MISSING_PDF_BUFFER_MESSAGE,
+    });
+
+    // Must fail on attempt #1 with ZERO automatic retries
+    expect(attemptCount).toBe(1);
+    expect(provider.callCount('generateText')).toBe(0);
+
+    // User clicks "Matikan halaman ini"
+    await disableVisionPageAndSkipTask(taskId, page2Id);
+
+    const updatedPage = await pagesRepo.get(page2Id);
+    const updatedTask = await tasksRepo.get(taskId);
+    expect(updatedPage?.enabled).toBe(false);
+    expect(updatedTask?.status).toBe('skipped');
+  });
+
+  it('stores fileBuffer for all PDFs up to maxStoredPdfBufferBytes even without initial needsVision, and omits + notifies above limit', async () => {
+    const projectId = await getOrCreateDefaultProject();
+
+    // Create a 1-page PDF where needsVision is false (>= 40 chars)
+    const pdfDoc = await PDFDocument.create();
+    const page = pdfDoc.addPage([600, 800]);
+    page.drawText(
+      'Halaman teks lengkap lebih dari empat puluh karakter sehingga needsVision bernilai false saat awal diunggah.',
+      { x: 50, y: 700, size: 12 },
+    );
+    const pdfBytes = await pdfDoc.save();
+    const pdfBuffer = pdfBytes.buffer.slice(
+      pdfBytes.byteOffset,
+      pdfBytes.byteOffset + pdfBytes.byteLength,
+    ) as ArrayBuffer;
+
+    const normalSourceId = await ingestFile(
+      {
+        name: 'teks-penuh.pdf',
+        buffer: pdfBuffer,
+        mimeType: 'application/pdf',
+      },
+      projectId,
+    );
+    const normalSource = await sourcesRepo.get(normalSourceId);
+    expect(normalSource?.fileBuffer).toBeInstanceOf(ArrayBuffer);
+
+    // Clear fileBuffers via sourcesRepo.clearAllFileBuffers()
+    const cleared = await sourcesRepo.clearAllFileBuffers();
+    expect(cleared).toBe(1);
+    const afterClear = await sourcesRepo.get(normalSourceId);
+    expect(afterClear?.fileBuffer).toBeUndefined();
+
+    // Temporarily lower limit to 100 bytes to test above-limit behavior without allocating 26 MB
+    const originalLimit = INGEST_LIMITS.maxStoredPdfBufferBytes;
+    (INGEST_LIMITS as { maxStoredPdfBufferBytes: number }).maxStoredPdfBufferBytes = 100;
+    try {
+      useUIStore.getState().setIngestNotice(null);
+      const largeSourceId = await ingestFile(
+        {
+          name: 'raksasa.pdf',
+          buffer: pdfBuffer,
+          mimeType: 'application/pdf',
+        },
+        projectId,
+      );
+      const largeSource = await sourcesRepo.get(largeSourceId);
+      expect(largeSource?.fileBuffer).toBeUndefined();
+      expect(useUIStore.getState().ingestNotice).toContain('raksasa.pdf');
+    } finally {
+      (INGEST_LIMITS as { maxStoredPdfBufferBytes: number }).maxStoredPdfBufferBytes =
+        originalLimit;
+    }
   });
 });
 

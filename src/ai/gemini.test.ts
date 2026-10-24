@@ -2,8 +2,17 @@ import type { GoogleGenAI } from '@google/genai';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { toGeminiJsonSchema } from '../ast/schema';
-import { pickDefaultModels } from '../config/models';
-import { GeminiProvider, mapToProviderError } from './gemini';
+import {
+  detectModelMode,
+  pickDefaultModels,
+  pickModelsForMode,
+} from '../config/models';
+import {
+  GeminiProvider,
+  mapToProviderError,
+  TIER_UNAVAILABLE_MESSAGE,
+} from './gemini';
+import { ProviderError, redactApiKey } from './provider';
 
 describe('GeminiProvider & error mapping', () => {
   const SimpleSchema = z.strictObject({
@@ -189,6 +198,70 @@ describe('GeminiProvider & error mapping', () => {
       reduceModel: 'gemini-3.0-pro',
       visionModel: 'gemini-3.0-flash',
     });
+  });
+
+  it('picks Free vs Quality mode models dynamically and detects custom mode on manual edit', () => {
+    const models = [
+      { id: 'gemini-2.5-flash-lite', displayName: 'Gemini 2.5 Flash-Lite' },
+      { id: 'gemini-3.0-flash-lite', displayName: 'Gemini 3.0 Flash-Lite' },
+      { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash' },
+      { id: 'gemini-3.0-flash', displayName: 'Gemini 3.0 Flash' },
+      { id: 'gemini-3.0-pro', displayName: 'Gemini 3.0 Pro' },
+    ];
+
+    const freePicked = pickModelsForMode(models, 'free');
+    expect(freePicked).toEqual({
+      mapModel: 'gemini-3.0-flash-lite',
+      visionModel: 'gemini-3.0-flash-lite',
+      reduceModel: 'gemini-3.0-flash', // NEVER pro in free mode
+    });
+
+    const qualityPicked = pickModelsForMode(models, 'quality');
+    expect(qualityPicked).toEqual({
+      mapModel: 'gemini-3.0-flash',
+      visionModel: 'gemini-3.0-flash',
+      reduceModel: 'gemini-3.0-pro',
+    });
+
+    expect(detectModelMode(freePicked, models)).toBe('free');
+    expect(detectModelMode(qualityPicked, models)).toBe('quality');
+    expect(
+      detectModelMode({ ...freePicked, reduceModel: 'gemini-2.5-flash' }, models),
+    ).toBe('custom');
+  });
+
+  it('maps model unavailable in free tier (limit: 0 or free-tier message) to non-retryable quota error with clear Indonesian message', () => {
+    const zeroLimitErr = Object.assign(
+      new Error(
+        '429 RESOURCE_EXHAUSTED: Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0',
+      ),
+      { status: 429 },
+    );
+    const mappedZero = mapToProviderError(zeroLimitErr);
+    expect(mappedZero.kind).toBe('quota');
+    expect(mappedZero.message).toBe(TIER_UNAVAILABLE_MESSAGE);
+
+    const permDeniedTierErr = Object.assign(
+      new Error('Model gemini-3.0-pro is not available on the free tier. Please enable billing.'),
+      { status: 403 },
+    );
+    const mappedPerm = mapToProviderError(permDeniedTierErr);
+    expect(mappedPerm.kind).toBe('quota');
+    expect(mappedPerm.message).toBe(TIER_UNAVAILABLE_MESSAGE);
+  });
+
+  it('redacts API key from ProviderError messages and raw network/SDK errors', () => {
+    const secretKey = 'AIzaSyD9876543210SecretKeyTestValue123';
+    const rawErr = new Error(
+      `Request failed: https://generativelanguage.googleapis.com/v1beta/models?key=${secretKey} with token ${secretKey}`,
+    );
+    const mapped = mapToProviderError(rawErr, undefined, secretKey);
+    expect(mapped.message).not.toContain(secretKey);
+    expect(mapped.message).toContain('[REDACTED_KEY]');
+
+    const directErr = new ProviderError('network', `Failed with key=${secretKey}`);
+    expect(directErr.message).not.toContain(secretKey);
+    expect(redactApiKey(`Bearer ${secretKey}`, secretKey)).toBe('Bearer [REDACTED_KEY]');
   });
 });
 

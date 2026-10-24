@@ -18,6 +18,8 @@ interface UIState {
   setSettingsOpen: (open: boolean) => void;
   loadedModels: ModelOption[];
   setLoadedModels: (models: ModelOption[]) => void;
+  ingestNotice: string | null;
+  setIngestNotice: (notice: string | null) => void;
 }
 
 export const useUIStore = create<UIState>((set) => ({
@@ -33,4 +35,6 @@ export const useUIStore = create<UIState>((set) => ({
   setSettingsOpen: (isSettingsOpen) => set({ isSettingsOpen }),
   loadedModels: [],
   setLoadedModels: (loadedModels) => set({ loadedModels }),
+  ingestNotice: null,
+  setIngestNotice: (ingestNotice) => set({ ingestNotice }),
 }));

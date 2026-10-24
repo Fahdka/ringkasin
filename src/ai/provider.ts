@@ -21,6 +21,25 @@ export type ProviderErrorKind =
   | 'rate_limit' | 'quota' | 'auth' | 'network' | 'server'
   | 'blocked' | 'truncated' | 'invalid_output' | 'aborted';
 
+/**
+ * Redacts Google API keys (`AIza...`), query/header key tokens (`key=...`, `api_key=...`),
+ * and any known API key string so secrets never appear in logs, errors, or Dexie rows.
+ */
+export function redactApiKey(text: string, knownKey?: string): string {
+  if (!text) return text;
+  let redacted = text
+    .replace(/AIza[0-9A-Za-z_-]{8,}/g, '[REDACTED_KEY]')
+    .replace(/([?&]key=)[0-9A-Za-z_-]{8,}/gi, '$1[REDACTED_KEY]')
+    .replace(/(api[_-]?key\s*[:=]\s*["']?)[0-9A-Za-z_-]{8,}/gi, '$1[REDACTED_KEY]');
+
+  const trimmedKnown = knownKey?.trim();
+  if (trimmedKnown && trimmedKnown.length >= 6) {
+    const escaped = trimmedKnown.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    redacted = redacted.replace(new RegExp(escaped, 'g'), '[REDACTED_KEY]');
+  }
+  return redacted;
+}
+
 export class ProviderError extends Error {
   readonly kind: ProviderErrorKind;
   readonly status?: number;
@@ -32,7 +51,7 @@ export class ProviderError extends Error {
     status?: number,
     retryAfterMs?: number,
   ) {
-    super(message);
+    super(redactApiKey(message));
     this.kind = kind;
     this.status = status;
     this.retryAfterMs = retryAfterMs;

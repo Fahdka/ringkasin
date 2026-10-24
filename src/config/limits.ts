@@ -26,6 +26,27 @@ export const CONCURRENCY = {
   outline: 1,
 } as const;
 
+export const CONCURRENCY_BY_MODE = {
+  free: {
+    map: 2,
+    vision: 1,
+    reduce: 1,
+    outline: 1,
+  },
+  quality: {
+    map: 3,
+    vision: 2,
+    reduce: 2,
+    outline: 1,
+  },
+  custom: {
+    map: 2,
+    vision: 1,
+    reduce: 1,
+    outline: 1,
+  },
+} as const;
+
 export const RETRY = {
   maxAttempts: 6,
   baseDelayMs: 2_000,
@@ -44,6 +65,8 @@ export const INGEST_LIMITS = {
   /** Max file size in bytes (50MB for documents, 25MB for images). */
   maxDocSizeBytes: 50 * 1024 * 1024,
   maxImageSizeBytes: 25 * 1024 * 1024,
+  /** Max PDF size whose raw ArrayBuffer is persisted in IndexedDB for post-refresh Vision rendering (25MB). */
+  maxStoredPdfBufferBytes: 25 * 1024 * 1024,
   /** Text sources are split into pages of about this many characters. */
   textPageChars: 3_000,
   /** PDF/image pages are marked needsVision below this many cleaned characters. */

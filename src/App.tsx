@@ -12,7 +12,7 @@ import { TopBar } from './ui/layout/TopBar';
 import { PipelinePanel } from './ui/pipeline/PipelinePanel';
 import { PromptPanel } from './ui/prompt/PromptPanel';
 import { ResultPreviewPanel } from './ui/result/ResultPreviewPanel';
-import { applyThemeToDom, SettingsModal } from './ui/settings/SettingsModal';
+import { syncDocumentTheme, SettingsModal } from './ui/settings/SettingsModal';
 import { AccurateTokenButton } from './ui/sources/AccurateTokenButton';
 import { DropZone } from './ui/sources/DropZone';
 import {
@@ -34,10 +34,12 @@ export default function App() {
   const setActiveTab = useUIStore((s) => s.setActiveTab);
   const isSettingsOpen = useUIStore((s) => s.isSettingsOpen);
   const setSettingsOpen = useUIStore((s) => s.setSettingsOpen);
+  const ingestNotice = useUIStore((s) => s.ingestNotice);
+  const setIngestNotice = useUIStore((s) => s.setIngestNotice);
 
   useEffect(() => {
     void recoverCrashedTasks();
-    void settingsRepo.getOr('theme', 'system').then(applyThemeToDom);
+    void settingsRepo.getOr('theme', 'system').then(syncDocumentTheme);
     void getOrCreateDefaultProject().then(setProjectId);
   }, []);
 
@@ -140,6 +142,23 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setErrorMessage(null)}
+                className="ml-2 font-bold hover:opacity-80"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
+          {ingestNotice && (
+            <div
+              role="status"
+              className="p-3 border border-status-warning/40 bg-status-warning/10 text-status-warning rounded-md text-[12px] flex items-start justify-between"
+            >
+              <span>{ingestNotice}</span>
+              <button
+                type="button"
+                onClick={() => setIngestNotice(null)}
+                aria-label="Tutup pemberitahuan"
                 className="ml-2 font-bold hover:opacity-80"
               >
                 ✕

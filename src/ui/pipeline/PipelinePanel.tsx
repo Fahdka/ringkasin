@@ -4,6 +4,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
+  EyeOff,
   Loader2,
   MinusCircle,
   Pause,
@@ -20,10 +21,31 @@ import {
   type OrchestratorState,
   type PreflightEstimate,
 } from '../../ai/pipeline/orchestrator';
+import { disableVisionPageAndSkipTask } from '../../ai/pipeline/vision';
 import type { AIProvider } from '../../ai/provider';
-import { settingsRepo, tasksRepo, usageRepo } from '../../db/repos';
+import {
+  FALLBACK_FREE_MAP_MODEL,
+  FALLBACK_MAP_MODEL,
+} from '../../config/models';
+import {
+  chunksRepo,
+  outlinesRepo,
+  pagesRepo,
+  settingsRepo,
+  sourcesRepo,
+  tasksRepo,
+  usageRepo,
+} from '../../db/repos';
 import type { UsageTotals } from '../../db/repos/usage';
-import type { TaskPhase, TaskRecord, TaskStatus } from '../../db/types';
+import type {
+  ChunkRecord,
+  OutlineSection,
+  PageRecord,
+  SourceRecord,
+  TaskPhase,
+  TaskRecord,
+  TaskStatus,
+} from '../../db/types';
 import { formatNumber } from '../../lib/format';
 import { useUIStore } from '../../state/ui';
 import { PreflightPanel } from './PreflightPanel';
@@ -43,9 +65,17 @@ const PHASE_TITLES: Record<TaskPhase, string> = {
 };
 
 const EMPTY_ESTIMATE: PreflightEstimate = {
+  modelMode: 'free',
+  modelsByPhase: {
+    vision: FALLBACK_FREE_MAP_MODEL,
+    map: FALLBACK_FREE_MAP_MODEL,
+    outline: FALLBACK_MAP_MODEL,
+    reduce: FALLBACK_MAP_MODEL,
+  },
   phases: {
     vision: {
       phase: 'vision',
+      model: FALLBACK_FREE_MAP_MODEL,
       requests: 0,
       cachedRequests: 0,
       estimatedInputTokens: 0,
@@ -54,6 +84,7 @@ const EMPTY_ESTIMATE: PreflightEstimate = {
     },
     map: {
       phase: 'map',
+      model: FALLBACK_FREE_MAP_MODEL,
       requests: 0,
       cachedRequests: 0,
       estimatedInputTokens: 0,
@@ -62,6 +93,7 @@ const EMPTY_ESTIMATE: PreflightEstimate = {
     },
     outline: {
       phase: 'outline',
+      model: FALLBACK_MAP_MODEL,
       requests: 0,
       cachedRequests: 0,
       estimatedInputTokens: 0,
@@ -70,6 +102,7 @@ const EMPTY_ESTIMATE: PreflightEstimate = {
     },
     reduce: {
       phase: 'reduce',
+      model: FALLBACK_MAP_MODEL,
       requests: 0,
       cachedRequests: 0,
       estimatedInputTokens: 0,
@@ -86,6 +119,49 @@ const EMPTY_ESTIMATE: PreflightEstimate = {
   totalEstimatedInputTokens: 0,
   totalMaxOutputTokens: 0,
 };
+
+export function resolveTaskDisplayLabel(
+  task: TaskRecord,
+  lookup: {
+    pagesById: Map<string, PageRecord>;
+    sourcesById: Map<string, SourceRecord>;
+    chunks: ChunkRecord[];
+    outlineSectionsById: Map<string, OutlineSection>;
+    fallbackOrder: number;
+  },
+): string {
+  if (task.label && task.label.trim().length > 0) {
+    return task.label;
+  }
+
+  switch (task.phase) {
+    case 'vision': {
+      const page = lookup.pagesById.get(task.refId);
+      if (page) {
+        const source = lookup.sourcesById.get(page.sourceId);
+        return `Vision, hal. ${page.index} (${source?.name ?? 'berkas'})`;
+      }
+      return `Vision, hal. ${lookup.fallbackOrder}`;
+    }
+    case 'map': {
+      const chunkIdx = lookup.chunks.findIndex((c) => c.id === task.refId);
+      if (chunkIdx >= 0) {
+        const chunk = lookup.chunks[chunkIdx]!;
+        return `Map, chunk ${chunkIdx + 1} (hal. ${chunk.pageStart}-${chunk.pageEnd})`;
+      }
+      return `Map, chunk ${lookup.fallbackOrder}`;
+    }
+    case 'outline':
+      return 'Outline';
+    case 'reduce': {
+      const sec = lookup.outlineSectionsById.get(task.refId);
+      if (sec) {
+        return `Reduce, ${sec.title}`;
+      }
+      return `Reduce, Seksi ${lookup.fallbackOrder}`;
+    }
+  }
+}
 
 export const TaskStatusChip: React.FC<{
   status: TaskStatus;
@@ -152,13 +228,19 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
     return defaultOrchestrator.subscribe(setOrchState);
   }, []);
 
+  const tasks =
+    useLiveQuery(() => tasksRepo.listByProject(projectId), [projectId]) ?? [];
+  const hasActiveCountdown =
+    Boolean(orchState.rateLimitUntil) ||
+    tasks.some((t) => typeof t.retryUntil === 'number');
+
   useEffect(() => {
-    if (!orchState.rateLimitUntil) return;
+    if (!hasActiveCountdown) return;
     const id = setInterval(() => {
       setNowTick(Date.now());
     }, 250);
     return () => clearInterval(id);
-  }, [orchState.rateLimitUntil]);
+  }, [hasActiveCountdown]);
 
   const countdownSec =
     orchState.rateLimitUntil && orchState.rateLimitUntil > nowTick
@@ -167,9 +249,20 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
 
   const estimate =
     useLiveQuery(() => computePreflightEstimate(projectId), [projectId]) ?? EMPTY_ESTIMATE;
-  const tasks =
-    useLiveQuery(() => tasksRepo.listByProject(projectId), [projectId]) ?? [];
   const ledger = useLiveQuery(() => usageRepo.totalsByPhase(projectId), [projectId]);
+  const sources =
+    useLiveQuery(() => sourcesRepo.listByProject(projectId), [projectId]) ?? [];
+  const pages =
+    useLiveQuery(() => pagesRepo.all(), [projectId]) ?? [];
+  const chunks =
+    useLiveQuery(() => chunksRepo.listByProject(projectId), [projectId]) ?? [];
+  const outline = useLiveQuery(() => outlinesRepo.getForProject(projectId), [projectId]);
+
+  const pagesById = new Map(pages.map((p) => [p.id, p]));
+  const sourcesById = new Map(sources.map((s) => [s.id, s]));
+  const outlineSectionsById = new Map(
+    (outline?.sections ?? []).map((sec) => [sec.id, sec]),
+  );
 
   const resolveProvider = async (): Promise<AIProvider | null> => {
     if (providerOverride) return providerOverride;
@@ -205,6 +298,11 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
         provider,
       });
     }
+  };
+
+  const handleDisableVisionPage = async (task: TaskRecord) => {
+    setInlineError(null);
+    await disableVisionPageAndSkipTask(task.id, task.refId);
   };
 
   return (
@@ -308,6 +406,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
         {PHASE_ORDER.map((phase) => {
           const phaseTasks = tasks.filter((t) => t.phase === phase);
           const doneCount = phaseTasks.filter((t) => t.status === 'done').length;
+          const skippedCount = phaseTasks.filter((t) => t.status === 'skipped').length;
           const totalCount = phaseTasks.length;
 
           return (
@@ -319,41 +418,103 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                 <span className="text-[13px] font-semibold text-fg">{PHASE_TITLES[phase]}</span>
                 <span className="text-[12px] font-mono text-muted tabular-nums">
                   {doneCount} / {totalCount} tugas selesai
+                  {skippedCount > 0 ? ` (${skippedCount} dilewati)` : ''}
                 </span>
               </div>
+
+              {phase === 'vision' && orchState.visionSkippedSummary && (
+                <div className="text-[11px] text-status-warning bg-status-warning/10 border border-status-warning/30 rounded px-2.5 py-1.5">
+                  {orchState.visionSkippedSummary}
+                </div>
+              )}
 
               {phaseTasks.length === 0 ? (
                 <p className="text-[12px] text-muted">Belum ada tugas yang dijadwalkan.</p>
               ) : (
                 <ul className="divide-y divide-line/60">
-                  {phaseTasks.map((task) => (
-                    <li
-                      key={task.id}
-                      className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-[12px]"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="font-mono text-muted truncate max-w-[260px]">
-                          {task.refId}
-                        </span>
-                        {task.attempts > 1 && (
-                          <span className="text-[11px] font-mono text-muted">
-                            (percobaan #{task.attempts})
-                          </span>
-                        )}
-                        {task.error && (
-                          <span className="text-[11px] text-status-error truncate max-w-xs">
-                            — {task.error}
-                          </span>
-                        )}
-                      </div>
+                  {phaseTasks.map((task, idx) => {
+                    const displayLabel = resolveTaskDisplayLabel(task, {
+                      pagesById,
+                      sourcesById,
+                      chunks,
+                      outlineSectionsById,
+                      fallbackOrder: idx + 1,
+                    });
 
-                      <TaskStatusChip
-                        status={task.status}
-                        taskLabel={task.refId}
-                        onRetry={() => void handleRetryTask(task)}
-                      />
-                    </li>
-                  ))}
+                    const taskWaitSec =
+                      task.retryUntil && task.retryUntil > nowTick
+                        ? Math.ceil((task.retryUntil - nowTick) / 1000)
+                        : null;
+
+                    const retryDetailParts: string[] = [];
+                    if (task.lastErrorKind) {
+                      retryDetailParts.push(
+                        task.lastErrorStatus
+                          ? `${task.lastErrorKind} (HTTP ${task.lastErrorStatus})`
+                          : task.lastErrorKind,
+                      );
+                    }
+                    if (task.lastErrorMessage) {
+                      retryDetailParts.push(task.lastErrorMessage);
+                    }
+                    const retryReasonText =
+                      retryDetailParts.length > 0
+                        ? retryDetailParts.join(': ')
+                        : task.error ?? 'Gangguan sementara';
+
+                    return (
+                      <li
+                        key={task.id}
+                        className="py-2 flex flex-wrap items-center justify-between gap-2 text-[12px]"
+                      >
+                        <div className="flex flex-col gap-0.5 min-w-0 flex-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span
+                              title={task.refId}
+                              className="font-medium text-fg truncate max-w-[340px]"
+                            >
+                              {displayLabel}
+                            </span>
+
+                            {task.attempts > 1 && (
+                              <span className="text-[11px] font-mono text-status-warning">
+                                (percobaan #{task.attempts} — {retryReasonText}
+                                {taskWaitSec !== null && taskWaitSec > 0
+                                  ? ` • menunggu ${taskWaitSec} dtk`
+                                  : ''}
+                                )
+                              </span>
+                            )}
+                          </div>
+
+                          {task.error && (
+                            <span className="text-[11px] text-status-error">
+                              {task.error}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {task.phase === 'vision' && task.status === 'error' && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDisableVisionPage(task)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium text-fg bg-app border border-line hover:bg-surface transition-colors"
+                            >
+                              <EyeOff size={11} />
+                              <span>Matikan halaman ini</span>
+                            </button>
+                          )}
+
+                          <TaskStatusChip
+                            status={task.status}
+                            taskLabel={`${displayLabel} (${task.refId})`}
+                            onRetry={() => void handleRetryTask(task)}
+                          />
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
@@ -366,7 +527,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
           aria-label="Peringatan Rekonsiliasi Outline"
           className="p-3 bg-surface border border-status-warning/40 rounded-md space-y-1 text-[12px]"
         >
-          <div className="font-semibold text-status-warning">Catatan Penyesuaian Outline</div>
+          <div className="font-semibold text-status-warning">Catatan Penyesuaian Alur</div>
           <ul className="list-disc pl-4 text-muted space-y-0.5">
             {orchState.warnings.map((w, idx) => (
               <li key={idx}>{w}</li>
@@ -409,7 +570,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                     <td className="py-1.5 px-3 text-right">{formatNumber(row.inputTokens)}</td>
                     <td className="py-1.5 px-3 text-right">{formatNumber(row.outputTokens)}</td>
                     <td className="py-1.5 px-3 text-right">{formatNumber(row.cachedTokens)}</td>
-                    <td className="py-1.5 pl-3 text-right">
+                    <td className="py-1.5 pl-3 font-right text-right">
                       {(row.ms / 1000).toFixed(1)} dtk
                     </td>
                   </tr>

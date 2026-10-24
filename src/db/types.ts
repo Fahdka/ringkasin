@@ -121,8 +121,15 @@ export interface TaskRecord {
   status: TaskStatus;
   /** Id of the page, chunk, or outline section this task works on. */
   refId: string;
+  /** Human-readable task label shown in the Alur tab. */
+  label?: string;
   attempts: number;
   error?: string;
+  /** Transient retry diagnostics when attempts > 1. */
+  lastErrorKind?: string;
+  lastErrorStatus?: number;
+  lastErrorMessage?: string;
+  retryUntil?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -152,6 +159,7 @@ export interface CacheRecord {
 /** Typed key/value settings. The API key lives here and nowhere else. */
 export interface SettingsValues {
   apiKey: string;
+  modelMode: 'free' | 'quality' | 'custom';
   mapModel: string;
   reduceModel: string;
   visionModel: string;
