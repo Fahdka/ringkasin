@@ -9,3 +9,4 @@ export function canShareFiles(): boolean {
   if (typeof navigator === 'undefined' || !('canShare' in navigator)) return false;
   return typeof navigator.canShare === 'function';
 }
+

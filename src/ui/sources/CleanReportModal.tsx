@@ -87,3 +87,4 @@ export const CleanReportModal: React.FC<CleanReportModalProps> = ({
     </div>
   );
 };
+

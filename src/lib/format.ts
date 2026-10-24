@@ -15,3 +15,4 @@ export function formatPercent(value: number): string {
 export function formatNumber(n: number): string {
   return new Intl.NumberFormat('id-ID').format(n);
 }
+

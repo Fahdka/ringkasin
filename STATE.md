@@ -1,11 +1,12 @@
-# STATE (updated: stage 2, 2026-10-24)
+# STATE (updated: stage 2 bugfix, 2026-10-24)
 ## Status
-typecheck ok | lint ok | tests: 13/161 pass | build ok | placeholders: none
+typecheck ok | lint ok | tests: 13/163 pass | build ok | placeholders: none
 ## Decisions that affect later stages (max 8 lines)
 - PageRecord image stored as ArrayBuffer instead of Blob to avoid IndexedDB serialization/cloning failures.
-- pdfjs-dist uses standard worker with uint8Array toHex polyfilled in test environment.
-- cleanSource returns exact CleaningReport (page numbers, headers/footers, TOC, biblio, boilerplate, buildup).
-- dedupParagraphs uses MinHash 64 permutations deterministically; exempts paragraphs < 8 words.
+- File sizes captured prior to PDF parsing because pdfjs-dist transfers/detaches ArrayBuffers in worker threads.
+- File list items use 2-line layout (title top, metadata bottom) to avoid truncation in 320px sidebar.
+- Source rows display savings percent "−N%" or "0%" when no savings.
+- cleanSource returns exact CleaningReport; dedup uses MinHash 64 permutations deterministically.
 - chunkSource splits safe blocks without breaking markdown tables, code, or numbered lists.
 - Recomputing cleaning/dedup/chunking is reactive on page/source toggles without re-parsing files.
 ## Modules (one line per file: path — key exports)

@@ -23,3 +23,4 @@ export const useUIStore = create<UIState>((set) => ({
   processingProgress: null,
   setProcessingProgress: (processingProgress) => set({ processingProgress }),
 }));
+

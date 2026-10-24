@@ -139,13 +139,14 @@ export async function ingestFile(
 ): Promise<string> {
   const fileName = file.name;
   const mimeType = 'type' in file ? file.type : file.mimeType;
-  const buffer = 'arrayBuffer' in file ? await file.arrayBuffer() : file.buffer;
+  const rawBuffer = 'arrayBuffer' in file ? await file.arrayBuffer() : file.buffer;
+  const fileSize = 'size' in file ? file.size : rawBuffer.byteLength;
 
   const imageGrayscale = await settingsRepo.getOr('imageGrayscale', false);
   const imageBoostContrast = await settingsRepo.getOr('imageBoostContrast', false);
 
   const { kind, document, imageBuffer } = await routeAndParseFile(
-    buffer,
+    rawBuffer,
     fileName,
     mimeType,
     { grayscale: imageGrayscale, boostContrast: imageBoostContrast },
@@ -162,7 +163,7 @@ export async function ingestFile(
     name: fileName,
     kind,
     mime: mimeType,
-    sizeBytes: buffer.byteLength,
+    sizeBytes: fileSize,
     enabled: true,
     order,
     pageCount: document.pageCount,

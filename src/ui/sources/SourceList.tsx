@@ -63,53 +63,66 @@ export const SourceList: React.FC<SourceListProps> = ({ projectId }) => {
         const isExpanded = expandedSourceId === src.id;
         const savingsRatio =
           src.rawTokens > 0 ? (src.rawTokens - src.cleanTokens) / src.rawTokens : 0;
+        const savingsPercent = Math.max(0, Math.round(savingsRatio * 100));
+        const savingsDisplay = savingsPercent > 0 ? `−${formatPercent(savingsRatio)}` : '0%';
 
         return (
           <div key={src.id} className="flex flex-col">
-            <div className="flex items-center gap-3 p-3 text-[13px] hover:bg-app/40 transition-colors">
-              <input
-                type="checkbox"
-                checked={src.enabled}
-                onChange={(e) => handleToggleSource(src.id, e.target.checked)}
-                className="rounded border-line text-primary focus:ring-ring"
-                aria-label={`Toggle sumber ${src.name}`}
-              />
-
-              <button
-                type="button"
-                onClick={() => setExpandedSourceId(isExpanded ? null : src.id)}
-                className="text-muted hover:text-fg"
-                title={isExpanded ? 'Tutup rincian halaman' : 'Buka rincian halaman'}
-              >
-                {isExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
-              </button>
-
-              <div className="flex items-center gap-2 flex-1 min-w-0">
-                {src.kind === 'image' ? (
-                  <Image size={16} className="text-muted shrink-0" />
-                ) : (
-                  <FileText size={16} className="text-muted shrink-0" />
-                )}
-                <span className="font-medium text-fg truncate" title={src.name}>
-                  {src.name}
-                </span>
-                <span className="text-[11px] px-1.5 py-0.2 rounded bg-app border border-line text-muted uppercase shrink-0">
-                  {src.kind}
-                </span>
+            <div className="flex items-start gap-2.5 p-3 text-[13px] hover:bg-app/40 transition-colors">
+              <div className="pt-0.5 shrink-0 flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={src.enabled}
+                  onChange={(e) => handleToggleSource(src.id, e.target.checked)}
+                  className="rounded border-line text-primary focus:ring-ring"
+                  aria-label={`Toggle sumber ${src.name}`}
+                />
+                <button
+                  type="button"
+                  onClick={() => setExpandedSourceId(isExpanded ? null : src.id)}
+                  className="text-muted hover:text-fg"
+                  title={isExpanded ? 'Tutup rincian halaman' : 'Buka rincian halaman'}
+                >
+                  {isExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                </button>
               </div>
 
-              <div className="flex items-center gap-3 text-muted shrink-0 font-mono text-[12px]">
-                <span>{src.pageCount} hal</span>
-                <span>{formatBytes(src.sizeBytes)}</span>
-                <span className="text-fg font-semibold">≈ {src.cleanTokens} tok</span>
-                {savingsRatio > 0 && (
-                  <span className="text-emerald-600 dark:text-emerald-400 font-sans text-[11px]">
-                    -{formatPercent(savingsRatio)}
+              {/* Main content: Title on top line, metadata underneath */}
+              <div className="flex-1 min-w-0 flex flex-col gap-1">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {src.kind === 'image' ? (
+                    <Image size={15} className="text-muted shrink-0" />
+                  ) : (
+                    <FileText size={15} className="text-muted shrink-0" />
+                  )}
+                  <span className="font-medium text-fg break-all line-clamp-2" title={src.name}>
+                    {src.name}
                   </span>
-                )}
+                  <span className="text-[10px] px-1 py-0.2 rounded bg-app border border-line text-muted uppercase shrink-0 font-mono">
+                    {src.kind}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-muted font-mono text-[11px]">
+                  <span>{src.pageCount} hal</span>
+                  <span>•</span>
+                  <span>{formatBytes(src.sizeBytes)}</span>
+                  <span>•</span>
+                  <span className="text-fg font-semibold">≈ {src.cleanTokens} tok</span>
+                  <span
+                    className={`font-sans text-[11px] font-medium ${
+                      savingsPercent > 0
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-muted'
+                    }`}
+                  >
+                    {savingsDisplay}
+                  </span>
+                </div>
               </div>
 
-              <div className="flex items-center gap-1 shrink-0 ml-2">
+              {/* Action buttons */}
+              <div className="flex items-center gap-1 shrink-0 pt-0.5">
                 {src.report && (
                   <button
                     type="button"
